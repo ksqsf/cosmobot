@@ -346,6 +346,12 @@ sendPhotoParts SendPhotoRequest{..} path fileName =
     <> maybePart "disable_notification" (boolText <$> disableNotification)
     <> maybePart "reply_to_message_id" (show <$> replyToMessageId)
 
+-- Animation uploads share photo metadata but use a different media field.
+sendAnimationParts :: SendPhotoRequest -> FilePath -> Maybe Text -> [Multipart.Part]
+sendAnimationParts request path fileName =
+  map (\part -> if Multipart.partName part == "photo" then part{Multipart.partName = "animation"} else part)
+    (sendPhotoParts request path fileName)
+
 sendDocumentParts :: SendDocumentRequest -> FilePath -> Maybe Text -> [Multipart.Part]
 sendDocumentParts SendDocumentRequest{..} path fileName =
   [ textPart "chat_id" (show chatId)

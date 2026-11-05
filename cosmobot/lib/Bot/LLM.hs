@@ -240,6 +240,7 @@ generatedImageMimeType outputFormat =
   case Text.toLower . Text.strip <$> outputFormat of
     Just "jpeg" -> "image/jpeg"
     Just "webp" -> "image/webp"
+    Just "gif" -> "image/gif"
     _ -> "image/png"
 
 generatedImageSourceName :: Text -> Text
@@ -247,6 +248,7 @@ generatedImageSourceName mime =
   case Text.toLower mime of
     "image/jpeg" -> "llm-image.jpg"
     "image/webp" -> "llm-image.webp"
+    "image/gif" -> "llm-image.gif"
     _ -> "llm-image.png"
 
 -- Reply Normalization

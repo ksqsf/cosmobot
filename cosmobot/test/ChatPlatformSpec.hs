@@ -13,6 +13,7 @@ import qualified Bot.Chat.Driver.Telegram as Telegram
 import qualified Bot.Chat.Driver.Telegram.Protocol as TelegramProtocol
 import qualified Bot.Chat.Driver.Telegram.Types as TelegramTypes
 import qualified Network.HTTP.Client as Client
+import qualified Network.HTTP.Client.MultipartFormData as Multipart
 import qualified Bot.HTTP as HTTPTransport
 import qualified Control.Retry as Retry
 import qualified Control.Exception as Exception
@@ -93,6 +94,7 @@ main =
       , testCase "Telegram bot message is ignored" testTelegramBotMessageIsIgnored
       , testCase "Telegram referenced message includes sender identity" testTelegramReferencedMessageIncludesSenderIdentity
       , testCase "Telegram rich messages use HTML, media, and structured replies" testTelegramRichMessageRequest
+      , testCase "Telegram GIF uploads use animation and preserve reply metadata" testTelegramAnimationParts
       , testCase "Telegram rich-message edits keep HTML content" testTelegramRichMessageEditRequest
       , testCase "Telegram rich-message fallback is safe" testTelegramRichMessageFallback
       , testCase "Driver HTTP retries back off three times" testDriverHttpRetries
@@ -625,6 +627,22 @@ testTelegramReferencedMessageIncludesSenderIdentity = do
   ((\user -> Text.unwords [user.firstName, fromMaybe "" user.lastName]) <$> (fetched >>= (.from))) @?= Just "Bob Smith"
   ((\user -> maybe (Text.pack (show user.id :: String)) ("@" <>) user.username) <$> (fetched >>= (.from))) @?= Just "@bob"
   (fetched >>= (.text)) @?= Just "quoted"
+
+testTelegramAnimationParts :: IO ()
+testTelegramAnimationParts = do
+  let request = Telegram.SendPhotoRequest
+        { Telegram.chatId = 42
+        , Telegram.messageThreadId = Just 7
+        , Telegram.photo = "media:gif"
+        , Telegram.caption = Just "loop"
+        , Telegram.parseMode = Nothing
+        , Telegram.captionEntities = Nothing
+        , Telegram.disableNotification = Nothing
+        , Telegram.replyToMessageId = Just 123
+        }
+      parts = TelegramProtocol.sendAnimationParts request "/tmp/generated.gif" (Just "llm-image.gif")
+  map Multipart.partName parts @?= ["chat_id", "animation", "message_thread_id", "caption", "reply_to_message_id"]
+  map Multipart.partFilename parts @?= [Nothing, Just "llm-image.gif", Nothing, Nothing, Nothing]
 
 testTelegramRichMessageRequest :: IO ()
 testTelegramRichMessageRequest =

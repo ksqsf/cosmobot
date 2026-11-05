@@ -29,6 +29,7 @@ module Bot.Effect.LLM
     -- * Transcript values
   , ImageRequestOptions (..)
   , defaultImageRequestOptions
+  , validateImageRequestOptions
   , AudioRequestOptions (..)
   , defaultAudioRequestOptions
   , ChatMessage (..)
@@ -74,6 +75,9 @@ data ImageRequestOptions = ImageRequestOptions
   , size :: !(Maybe Text)
   , background :: !(Maybe Text)
   , moderation :: !(Maybe Text)
+  , outputFormat :: !(Maybe Text)
+  , frameCount :: !(Maybe Int)
+  , frameDurationMs :: !(Maybe Int)
   }
   deriving (Eq, Show)
 
@@ -84,7 +88,20 @@ defaultImageRequestOptions =
     , size = Nothing
     , background = Nothing
     , moderation = Nothing
+    , outputFormat = Nothing
+    , frameCount = Nothing
+    , frameDurationMs = Nothing
     }
+
+-- | Validate animation controls after resolving provider defaults.
+validateImageRequestOptions :: Bool -> ImageRequestOptions -> Either Text ()
+validateImageRequestOptions editing options
+  | editing && options.outputFormat == Just "gif" = Left "GIF output is supported only by image_generate, not image_edit."
+  | any (\n -> n < 2 || n > 64) options.frameCount = Left "frame_count must be between 2 and 64."
+  | any (\n -> n < 20 || n > 2000) options.frameDurationMs = Left "frame_duration_ms must be between 20 and 2000."
+  | (isJust options.frameCount || isJust options.frameDurationMs) && options.outputFormat /= Just "gif" =
+      Left "frame_count and frame_duration_ms require output_format gif."
+  | otherwise = Right ()
 
 -- | Optional per-request audio controls supported by audio-generation providers.
 data AudioRequestOptions = AudioRequestOptions

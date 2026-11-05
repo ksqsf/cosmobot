@@ -28,6 +28,7 @@ import qualified Bot.Effect.HTTP as HTTP
 import qualified Bot.HTTP as HTTP
 import qualified Bot.Effect.LLM as LLM
 import Bot.LLM.Provider
+import qualified Bot.LLM.Provider as Provider
 import Bot.LLM.Types
 import Bot.Util.Aeson
 import qualified Bot.Util.StreamLifetime as StreamUtil
@@ -132,10 +133,17 @@ askImageOpenAIStreaming Config{imageProvider = Nothing} _ _ _ =
 askImageOpenAIStreaming Config{imageProvider = Just ImageProviderConfig{apiKey = Nothing}} _ _ _ =
   yieldTextResult (pure imageApiKeyNotConfiguredMessage)
 askImageOpenAIStreaming Config{imageProvider = Just provider@ImageProviderConfig{apiKey = Just key}} options messages storeImage
+  | Left err <- LLM.validateImageRequestOptions False resolved =
+      yieldTextResult (pure err)
   | provider.canGenerate =
-      storeImage provider key (streamImageGenerationOpenAIBytes provider key options messages)
+      storeImage effectiveProvider key (streamImageGenerationOpenAIBytes provider key options messages)
+  | resolved.outputFormat == Just "gif" || isJust options.outputFormat =
+      yieldTextResult (pure "Output format selection requires an Image API provider with can_generate = true.")
   | otherwise =
       askImageChatCompletionsOpenAIStreaming provider options messages
+  where
+    resolved = resolvedImageRequestOptions provider options
+    effectiveProvider = provider{Provider.outputFormat = resolved.outputFormat}
 
 askImageEditOpenAIStreaming
   :: (HTTP.HTTP :> es, IOE :> es, KatipE :> es, Timeout.Timeout :> es, Fail :> es, FileSystem :> es, Resource.Resource :> es)
@@ -154,8 +162,13 @@ askImageEditOpenAIStreaming _ _ _ [] _ _ =
   yieldTextResult (pure "Image editing requires at least one input image.")
 askImageEditOpenAIStreaming Config{imageProvider = Just ImageProviderConfig{apiKey = Nothing}} _ _ _ _ _ =
   yieldTextResult (pure imageApiKeyNotConfiguredMessage)
-askImageEditOpenAIStreaming Config{imageProvider = Just provider@ImageProviderConfig{apiKey = Just key}} options prompt imageRefs maskRef storeImage =
-  storeImage provider key (streamImageEditOpenAIBytes provider key options prompt imageRefs maskRef)
+askImageEditOpenAIStreaming Config{imageProvider = Just provider@ImageProviderConfig{apiKey = Just key}} options prompt imageRefs maskRef storeImage
+  | Left err <- LLM.validateImageRequestOptions True resolved =
+      yieldTextResult (pure err)
+  | otherwise =
+      storeImage provider{Provider.outputFormat = resolved.outputFormat} key (streamImageEditOpenAIBytes provider key options prompt imageRefs maskRef)
+  where
+    resolved = resolvedImageRequestOptions provider options
 
 askAudioOpenAIStreaming :: (HTTP.HTTP :> es, IOE :> es, KatipE :> es, Timeout.Timeout :> es, Fail :> es, FileSystem :> es, Resource.Resource :> es) => Config -> LLM.AudioRequestOptions -> [ChatMessage] -> Stream (Of Text) (Eff es) Text
 askAudioOpenAIStreaming Config{audioProvider = Nothing} _ _ =
@@ -314,6 +327,8 @@ data ImageGenerationRequest = ImageGenerationRequest
   , moderation :: !(Maybe Text)
   , stream :: !(Maybe Bool)
   , partialImages :: !(Maybe Int)
+  , frameCount :: !(Maybe Int)
+  , frameDurationMs :: !(Maybe Int)
   }
   deriving (Show, Generic)
     deriving Aeson.ToJSON via (SnakeJSONOmitNothing ImageGenerationRequest)
@@ -362,27 +377,30 @@ imageGenerationRequest provider options model prompt stream =
   ImageGenerationRequest
     { model = model
     , prompt = prompt
-    , outputFormat = provider.outputFormat
+    , outputFormat = resolved.outputFormat
     , quality = resolved.quality
     , size = resolved.size
     , background = resolved.background
     , moderation = resolved.moderation
-    , stream = stream
+    , stream = if resolved.outputFormat == Just "gif" then Nothing else stream
     , partialImages =
-        if stream == Just True
+        if stream == Just True && resolved.outputFormat /= Just "gif"
           then Just 0
           else Nothing
+    , frameCount = resolved.frameCount
+    , frameDurationMs = resolved.frameDurationMs
     }
   where
     resolved = resolvedImageRequestOptions provider options
 
 resolvedImageRequestOptions :: ImageProviderConfig -> LLM.ImageRequestOptions -> LLM.ImageRequestOptions
 resolvedImageRequestOptions provider options =
-  LLM.ImageRequestOptions
-    { quality = options.quality <|> provider.quality
-    , size = options.size <|> provider.size
-    , background = options.background <|> provider.background
-    , moderation = options.moderation <|> provider.moderation
+  options
+    { LLM.quality = options.quality <|> provider.quality
+    , LLM.size = options.size <|> provider.size
+    , LLM.background = options.background <|> provider.background
+    , LLM.moderation = options.moderation <|> provider.moderation
+    , LLM.outputFormat = Text.toLower . Text.strip <$> (options.outputFormat <|> provider.outputFormat)
     }
 
 audioSpeechRequest :: AudioProviderConfig -> LLM.AudioRequestOptions -> Text -> Text -> AudioSpeechRequest
@@ -569,7 +587,7 @@ imageEditMultipartParts provider options model prompt imageUploads maskUpload =
       , multipartTextPart "stream" "true"
       , multipartTextPart "partial_images" "0"
       ]
-        <> maybeTextPart "output_format" provider.outputFormat
+        <> maybeTextPart "output_format" resolved.outputFormat
         <> maybeTextPart "quality" resolved.quality
         <> maybeTextPart "size" resolved.size
         <> maybeTextPart "background" (imageEditBackground model resolved.background)
@@ -726,7 +744,8 @@ streamImageGenerationOpenAIBytes provider@ImageProviderConfig{baseUrl, model, re
   Q.fromChunks do
     let requestPath = ["images", "generations"]
         request = imageGenerationStreamingRequestPayload provider options model (imagePromptFromMessages messages)
-    httpRequest <- liftIO (sseJsonPostRequest baseUrl requestPath apiKey (secondsToMicroseconds (toInteger requestTimeout)) request)
+        accept = if (resolvedImageRequestOptions provider options).outputFormat == Just "gif" then "application/json" else "text/event-stream"
+    httpRequest <- liftIO (rawJsonPostRequest baseUrl requestPath apiKey (secondsToMicroseconds (toInteger requestTimeout)) accept request)
     imageBytesFromResponse (streamHttpResponseBody httpRequest)
 
 streamImageEditOpenAIBytes

@@ -618,18 +618,20 @@ replyTextAndImages :: (HTTP.HTTP :> es, Media.Media :> es, FileSystem :> es, IOE
 replyTextAndImages driver chatId replyToMessageId body = do
   let text = ChatEffect.renderReplyBody body
       images = ChatEffect.replyImageUrls body
-  sent <- withRichMessageFallback text
-    (do
-      (richMessage, mediaParts) <- prepareRichMessage driver text images
-      sendPreparedRichMessage driver SendRichMessageRequest
-        { chatId = chatId
-        , messageThreadId = Nothing
-        , richMessage = richMessage
-        , disableNotification = Nothing
-        , replyParameters = ReplyParameters <$> replyToMessageId
-        } mediaParts)
-    (legacyReply text images)
-  pure sent
+  hasGif <- any isJust <$> traverse cachedGifInfo images
+  let richReply = do
+        (richMessage, mediaParts) <- prepareRichMessage driver text images
+        sendPreparedRichMessage driver SendRichMessageRequest
+          { chatId = chatId
+          , messageThreadId = Nothing
+          , richMessage = richMessage
+          , disableNotification = Nothing
+          , replyParameters = ReplyParameters <$> replyToMessageId
+          } mediaParts
+  -- Rich photo blocks cannot preserve GIF animation.
+  if hasGif
+    then legacyReply text images
+    else withRichMessageFallback text richReply (legacyReply text images)
   where
     legacyReply text = \case
       [] ->
@@ -740,6 +742,19 @@ richMessageParts SendRichMessageRequest{..} =
 
 sendImageRequest :: (HTTP.HTTP :> es, Media.Media :> es, FileSystem :> es, IOE :> es, KatipE :> es) => Protocol.TelegramDriver -> SendPhotoRequest -> Eff es Message
 sendImageRequest driver request =
+  cachedGifInfo request.photo >>= \case
+    Just info ->
+      apiMultipartCall driver.config "sendAnimation" (sendAnimationParts request info.path info.sourceName)
+    Nothing ->
+      sendStillImageRequest driver request
+
+cachedGifInfo :: Media.Media :> es => Text -> Eff es (Maybe Media.MediaFileInfo)
+cachedGifInfo ref =
+  Media.mediaFileInfoByRef ref <&> (>>= \info ->
+    if Text.toLower info.mimeType == "image/gif" then Just info else Nothing)
+
+sendStillImageRequest :: (HTTP.HTTP :> es, Media.Media :> es, FileSystem :> es, IOE :> es, KatipE :> es) => Protocol.TelegramDriver -> SendPhotoRequest -> Eff es Message
+sendStillImageRequest driver request =
   Media.platformMediaRef "telegram" (telegramMediaScope driver) originalPhoto >>= \case
     Just telegramFileId ->
       sendPhoto driver (replacePhoto telegramFileId request)

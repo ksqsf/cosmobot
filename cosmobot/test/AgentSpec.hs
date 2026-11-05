@@ -64,6 +64,7 @@ import qualified Bot.Media.Interpreter as MediaInterpreter
 import qualified Bot.LLM.Config as LLMConfig
 import qualified Bot.LLM as LLMInterpreter
 import qualified Bot.LLM.OpenAI as LLMTransport
+import qualified Bot.LLM.Provider as LLMProvider
 import qualified Bot.LLM.Test as LLMTest
 import qualified Bot.Effect.Memory as Memory
 import qualified Bot.Effect.Resource as ResourceEffect
@@ -296,6 +297,7 @@ main =
       , testCase "ask handler requires mention for group non-bot replies but not private replies" testAskHandlerHandlesReplyToNonBotMessageByChatKind
       , testCase "LLM failure replies remain linked to their thread" testLLMFailureReplyLinksThread
       , testCase "image_generate tool passes image request options" testGenerateImageToolPassesImageRequestOptions
+      , testCase "image tools reject invalid animation arguments before calling LLM" testImageToolsRejectInvalidAnimation
       , testCase "image_cache tool caches image for current context" testViewImageToolCachesImageForContext
       , testCase "image_view rejects local file URLs without reading them" testViewImageToolRejectsLocalFileUrls
       , testCase "media_text reads cached media text slices" testReadMediaTextToolReadsCachedSlices
@@ -354,6 +356,9 @@ main =
       , testCase "LLM tool request content streams immediately when enabled" testLLMToolRequestContentStreamsImmediatelyWhenEnabled
       , testCase "LLM streaming response preserves token usage" testLLMStreamingResponsePreservesTokenUsage
       , testCase "LLM image stream request asks only for final image" testLLMImageStreamRequestAsksOnlyForFinalImage
+      , testCase "GIF requests disable streaming and override provider defaults" testLLMGifRequest
+      , testCase "GIF animation controls enforce endpoint and range limits" testLLMGifOptions
+      , testCase "GIF generation requests JSON and stores GIF metadata" testLLMGifTransport
       , testCase "LLM audio speech request includes provider options" testLLMAudioSpeechRequestIncludesProviderOptions
       , testCase "LLM image stream completed event yields final image bytes" testLLMImageStreamCompletedEventYieldsFinalImage
       , testCase "LLM image edit stream completed event yields final image bytes" testLLMImageEditStreamCompletedEventYieldsFinalImage
@@ -2325,10 +2330,13 @@ testGenerateImageToolPassesImageRequestOptions :: IO ()
 testGenerateImageToolPassesImageRequestOptions = do
   let generatedMediaRef = "media:mf_generated"
       generatedImage = "[image] " <> generatedMediaRef
-      expectedOptions = imageOptions "high" "1024x1536" "transparent" "low"
+      expectedOptions = (imageOptions "high" "1024x1536" "transparent" "low"){LLM.outputFormat = Just "gif", LLM.frameCount = Just 12, LLM.frameDurationMs = Just 150}
       args =
         Aeson.object
           [ "prompt" Aeson..= ("draw a glass tower" :: Text)
+          , "output_format" Aeson..= (" GIF " :: Text)
+          , "frame_count" Aeson..= (12 :: Int)
+          , "frame_duration_ms" Aeson..= (150 :: Int)
           , "quality" Aeson..= (" high " :: Text)
           , "size" Aeson..= ("1024x1536" :: Text)
           , "background" Aeson..= ("transparent" :: Text)
@@ -2352,6 +2360,24 @@ testGenerateImageToolPassesImageRequestOptions = do
   decodedToolResults (toList transcript.messages) @?=
     [Aeson.object ["result" Aeson..= ("ok" :: Text), "message_id" Aeson..= ("48" :: Text), "media_id" Aeson..= generatedMediaRef]]
   imageContextUrls transcript @?= [generatedMediaRef]
+
+testImageToolsRejectInvalidAnimation :: IO ()
+testImageToolsRejectInvalidAnimation =
+  for_
+    [ ("image_generate", ["output_format" Aeson..= ("gif" :: Text), "frame_count" Aeson..= (65 :: Int)], "frame_count")
+    , ("image_generate", ["output_format" Aeson..= ("gif" :: Text), "frame_duration_ms" Aeson..= (19 :: Int)], "frame_duration_ms")
+    , ("image_generate", ["output_format" Aeson..= ("png" :: Text), "frame_count" Aeson..= (9 :: Int)], "require")
+    , ("image_edit", ["output_format" Aeson..= (" GIF " :: Text)], "not image_edit")
+    ] $ \(name, fields, expectedError) -> do
+      answers <- IORef.newIORef
+        [ chatAnswer "" [toolCall "call-1" name (Aeson.object (["prompt" Aeson..= ("loop" :: Text)] <> fields))]
+        , chatAnswer "done" []
+        ]
+      calls <- IORef.newIORef ([] :: [ImageGenerateCall])
+      (_, transcript) <- runAgentWithImageGenerate answers calls "[image] media:unexpected" (ChatMock Nothing Nothing Nothing) $
+        runTestAgent 4 agentContext AgentTools.defaultTools (startWithEnabledTools ["work"] "loop")
+      IORef.readIORef calls >>= (@?= [])
+      assertBool "invalid animation produces an argument error" (expectedError `Text.isInfixOf` Text.unlines (toolOutputs transcript))
 
 testViewImageToolCachesImageForContext :: IO ()
 testViewImageToolCachesImageForContext =
@@ -2538,11 +2564,12 @@ testEditImageToolPassesImageRequestOptions = do
   let inputImage = "https://example.test/input.png"
       editedMediaRef = "media:mf_cinematic"
       editedImage = "[image] " <> editedMediaRef
-      expectedOptions = imageOptions "medium" "1536x1024" "opaque" "auto"
+      expectedOptions = (imageOptions "medium" "1536x1024" "opaque" "auto"){LLM.outputFormat = Just "jpeg"}
       message = testMessageWithImages [inputImage]
       args =
         Aeson.object
           [ "prompt" Aeson..= ("make it cinematic" :: Text)
+          , "output_format" Aeson..= ("jpeg" :: Text)
           , "quality" Aeson..= ("medium" :: Text)
           , "size" Aeson..= ("1536x1024" :: Text)
           , "background" Aeson..= (" opaque " :: Text)
@@ -2569,11 +2596,11 @@ testEditImageToolPassesImageRequestOptions = do
 
 imageOptions :: Text -> Text -> Text -> Text -> LLM.ImageRequestOptions
 imageOptions quality size background moderation =
-  LLM.ImageRequestOptions
-    { quality = Just quality
-    , size = Just size
-    , background = Just background
-    , moderation = Just moderation
+  LLM.defaultImageRequestOptions
+    { LLM.quality = Just quality
+    , LLM.size = Just size
+    , LLM.background = Just background
+    , LLM.moderation = Just moderation
     }
 
 testAgentRequestMergesCurrentMessageContextIntoSystemPrompt :: IO ()
@@ -4285,6 +4312,113 @@ testLLMImageStreamRequestAsksOnlyForFinalImage =
         , "stream" Aeson..= True
         , "partial_images" Aeson..= (0 :: Int)
         ]
+
+testLLMGifRequest :: IO ()
+testLLMGifRequest = do
+  let options = LLM.defaultImageRequestOptions
+        { LLM.outputFormat = Just "gif"
+        , LLM.frameCount = Just 12
+        , LLM.frameDurationMs = Just 150
+        }
+      payload cfg opts = LLMTransport.imageGenerationStreamingRequestPayload cfg opts "gpt-image-2.6-sunburst" "loop"
+      baseFields =
+        [ "model" Aeson..= ("gpt-image-2.6-sunburst" :: Text)
+        , "prompt" Aeson..= ("loop" :: Text)
+        , "output_format" Aeson..= ("gif" :: Text)
+        ]
+  payload imageStreamTestConfig options @?= Aeson.object
+    (baseFields <> ["frame_count" Aeson..= (12 :: Int), "frame_duration_ms" Aeson..= (150 :: Int)])
+  let gifProvider = imageStreamTestConfig{LLMProvider.outputFormat = Just " GIF "}
+  payload gifProvider LLM.defaultImageRequestOptions @?= Aeson.object baseFields
+  payload gifProvider LLM.defaultImageRequestOptions{LLM.outputFormat = Just "png"} @?= Aeson.object
+    [ "model" Aeson..= ("gpt-image-2.6-sunburst" :: Text)
+    , "prompt" Aeson..= ("loop" :: Text)
+    , "output_format" Aeson..= ("png" :: Text)
+    , "stream" Aeson..= True
+    , "partial_images" Aeson..= (0 :: Int)
+    ]
+  LLMTransport.imageGenerationStreamBytesFromPayloads
+    [Aeson.object ["data" Aeson..= [Aeson.object ["b64_json" Aeson..= ("R0lGODlh" :: Text)]]]]
+    @?= Right "GIF89a"
+
+testLLMGifTransport :: IO ()
+testLLMGifTransport =
+  withSQLiteTempPath "gif-transport" \dbPath ->
+    withTempDir "gif-transport-media" \dir ->
+      Exception.bracket (HTTP.newManager HTTP.defaultManagerSettings) HTTP.closeManager $ \manager -> do
+      let provider = imageStreamTestConfig
+            { LLMProvider.apiKey = Just "test-key"
+            , LLMProvider.canGenerate = True
+            , LLMProvider.model = "gpt-image-2.6-sunburst"
+            }
+          cfg = LLMConfig.defaultConfig{LLMProvider.imageProvider = Just provider}
+          mediaCfg = MediaConfig.defaultConfig{MediaConfig.cacheDir = dir </> "cache"}
+          options = LLM.defaultImageRequestOptions{LLM.outputFormat = Just "gif", LLM.frameCount = Just 2}
+      requests <- IORef.newIORef ([] :: [HTTP.Request])
+      let mockHTTP = interpret $ \_ -> \case
+            HTTP.Manager -> pure manager
+            HTTP.OpenResponse request -> liftIO do
+              IORef.modifyIORef' requests (<> [request])
+              chunks <- IORef.newIORef [LazyByteString.toStrict (Aeson.encode (Aeson.object ["data" Aeson..= [Aeson.object ["b64_json" Aeson..= ("R0lGODlh" :: Text)]]]))]
+              pure HTTPInternal.Response
+                { HTTPInternal.responseStatus = HTTPStatus.status200
+                , HTTPInternal.responseVersion = HTTPVersion.http11
+                , HTTPInternal.responseHeaders = [("Content-Type", "application/json")]
+                , HTTPInternal.responseBody = IORef.atomicModifyIORef' chunks $ \case
+                    [] -> ([], "")
+                    chunk : rest -> (rest, chunk)
+                , HTTPInternal.responseCookieJar = HTTP.createCookieJar []
+                , HTTPInternal.responseClose' = HTTPInternal.ResponseClose (pure ())
+                , HTTPInternal.responseOriginalRequest = request
+                , HTTPInternal.responseEarlyHints = []
+                }
+            _ -> error "Unexpected HTTP operation"
+      result <- runEff $
+        runFileSystem . runProcess . runFail . runConcurrent . runTestLog
+          . StorageSQLite.runStorageSQLitePath dbPath
+          . EffectfulResource.runResource . mockHTTP . runTimeout
+          . MediaInterpreter.runMedia mediaCfg . LLMInterpreter.runLLM cfg $ do
+            answer <- LLM.askImageWithHistoryWithOptions options [LLM.userText "loop"]
+            traverse Media.mediaFileInfoByRef (Chat.replyImageUrls answer)
+      case result of
+        Right [Just info] -> do
+          info.mimeType @?= "image/gif"
+          info.sourceName @?= Just "llm-image.gif"
+          StrictByteString.readFile info.path >>= (@?= "GIF89a")
+        other -> assertFailure ("expected cached GIF, got " <> show other)
+      captured <- IORef.readIORef requests
+      case captured of
+        [request] -> do
+          HTTP.path request @?= "/v1/images/generations"
+          filter ((== "Accept") . fst) (HTTP.requestHeaders request) @?= [("Accept", "application/json")]
+          case HTTP.requestBody request of
+            HTTP.RequestBodyLBS body -> do
+              let decoded = Aeson.eitherDecode body :: Either String Aeson.Value
+              decoded @?= Right (Aeson.object
+                [ "model" Aeson..= ("gpt-image-2.6-sunburst" :: Text)
+                , "prompt" Aeson..= ("loop" :: Text)
+                , "output_format" Aeson..= ("gif" :: Text)
+                , "frame_count" Aeson..= (2 :: Int)
+                ])
+            _ -> assertFailure "expected JSON request body"
+        _ -> assertFailure "expected exactly one generation request"
+
+testLLMGifOptions :: IO ()
+testLLMGifOptions = do
+  let gif = LLM.defaultImageRequestOptions{LLM.outputFormat = Just "gif"}
+  -- Exhaust the frame-count range and both sides; durations include nonmultiples of 10.
+  for_ [0..66] $ \count ->
+    for_ [19,20,21,1999,2000,2001] $ \duration -> do
+      let options = gif{LLM.frameCount = Just count, LLM.frameDurationMs = Just duration}
+      isRight (LLM.validateImageRequestOptions False options) @?=
+        (count >= 2 && count <= 64 && duration >= 20 && duration <= 2000)
+      assertBool "editing never accepts GIF" (isLeft (LLM.validateImageRequestOptions True options))
+  LLM.validateImageRequestOptions False gif @?= Right ()
+  for_ [Nothing, Just "png", Just "webp"] $ \format -> do
+    let still = LLM.defaultImageRequestOptions{LLM.outputFormat = format}
+    LLM.validateImageRequestOptions True still @?= Right ()
+    assertBool "frame count requires GIF" (isLeft (LLM.validateImageRequestOptions False still{LLM.frameCount = Just 9}))
+    assertBool "frame duration requires GIF" (isLeft (LLM.validateImageRequestOptions False still{LLM.frameDurationMs = Just 200}))
 
 testLLMAudioSpeechRequestIncludesProviderOptions :: IO ()
 testLLMAudioSpeechRequestIncludesProviderOptions =

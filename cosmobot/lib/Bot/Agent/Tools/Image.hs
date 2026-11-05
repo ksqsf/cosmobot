@@ -12,7 +12,7 @@ module Bot.Agent.Tools.Image
 where
 
 import Bot.Agent.Failure (externalServiceFailure)
-import Bot.Agent.Tool (ToolArgument, mapArgument, noisy, tool, withDescription)
+import Bot.Agent.Tool (ParsedArguments, parsedArguments, noisy, tool, withDescription)
 import Bot.Agent.Tools.Common
 import Bot.Agent.Types
 import Bot.Core.Message
@@ -21,6 +21,7 @@ import qualified Bot.Effect.LLM as LLM
 import qualified Bot.Effect.Media as Media
 import Bot.Prelude
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.Text as Text
 import qualified Streaming.Prelude as S
 
@@ -29,16 +30,11 @@ generateImageTool =
   noisy
   . withDescription "Generate an actual image from a prompt and send it to the current chat. Use this when the user *literally* asks to *draw*, *create*, or *generate* an image, including scheduled future image requests. After using this tool, keep the final answer brief and do not repeat the image URL. Never use this when the user is merely asking for, finding, or searching for an image; instead, use the web search tool."
   $ tool "image_generate"
-      ( requiredText "prompt" "Image generation prompt. Include the user's visual requirements, style, subject, text, and constraints."
-      , optionalImageText "quality" "Optional provider-supported image quality control, such as low, medium, high, auto, standard, or hd."
-      , optionalImageText "size" "Optional provider-supported image size control, such as 1024x1024, 1024x1536, 1536x1024, or auto."
-      , optionalImageText "background" "Optional provider-supported background control, such as transparent, opaque, or auto."
-      , optionalImageText "moderation" "Optional provider-supported moderation control, such as auto or low."
-      )
-      \rawPrompt quality size background moderation -> do
+      (imageArguments False)
+      \args -> do
         context <- askToolContext
-        let prompt = Text.strip rawPrompt
-            options = LLM.ImageRequestOptions{quality, size, background, moderation}
+        let prompt = args.prompt
+            options = args.options
         generated <- LLM.askImageWithHistoryWithOptions options [LLM.userWithImages prompt (contextDefaultImageUrls context)]
         case Chat.replyImageUrls generated of
           [] ->
@@ -51,20 +47,9 @@ editImageTool =
   noisy
   . withDescription "Edit one or more existing images with the configured image edit model and send the result to the current chat. Use this when the user asks to modify, restyle, inpaint, combine, or use attached/reference images to create an edited image. Omit image_urls to edit images attached to the current message. Use mask_image_url only when the user supplies an explicit mask image; the mask applies to the first input image."
   $ tool "image_edit"
-      ( requiredText "prompt" "Image edit instruction. Describe exactly what should change and what should stay preserved."
-      , mapArgument (pure . cleanImageUrls . fromMaybe [])
-          (optionalTextArray "image_urls" "Optional input image URLs or data image references. Omit this to use the images attached to the current user message. GPT image edit models accept up to 16 input images. Only base64, https://, or file:// is supported.")
-      , optionalImageText "mask_image_url" "Optional mask image URL or data image reference. The mask must match the first input image size and format and contain an alpha channel."
-      , optionalImageText "quality" "Optional provider-supported image quality control, such as low, medium, high, auto, standard, or hd."
-      , optionalImageText "size" "Optional provider-supported image size control, such as 1024x1024, 1024x1536, 1536x1024, or auto."
-      , optionalImageText "background" "Optional provider-supported background control, such as transparent, opaque, or auto."
-      , optionalImageText "moderation" "Optional provider-supported moderation control, such as auto or low."
-      )
-      \rawPrompt imageUrls maskImageUrl quality size background moderation -> do
+      (imageArguments True)
+      \editArgs -> do
         context <- askToolContext
-        let prompt = Text.strip rawPrompt
-            options = LLM.ImageRequestOptions{quality, size, background, moderation}
-            editArgs = EditImageArgs{prompt, imageUrls, maskImageUrl, options}
         let imageRefs = editImageInputRefs context editArgs
         case validateEditImageRefs imageRefs of
           Just failure ->
@@ -83,22 +68,56 @@ viewImageTool =
     (requiredText "url" "Image URL to add to the current model context. Use an http://, https://, data:image/*, mxc:// (in Matrix), or existing media: media ID.")
     viewImageUrl
 
-data EditImageArgs = EditImageArgs
+data ImageArgs = ImageArgs
   { prompt :: !Text
   , imageUrls :: ![Text]
   , maskImageUrl :: !(Maybe Text)
   , options :: !LLM.ImageRequestOptions
   }
 
-optionalImageText :: Text -> Text -> ToolArgument (Maybe Text)
-optionalImageText name description =
-  mapArgument (pure . (>>= nonEmptyText)) (optionalText name description)
+imageArguments :: Bool -> ParsedArguments ImageArgs
+imageArguments editing =
+  parsedArguments (objectSchema fields ["prompt"]) $ Aeson.withObject "image arguments" \obj -> do
+    prompt <- Text.strip <$> obj Aeson..: "prompt"
+    imageUrls <- if editing then cleanImageUrls . fromMaybe [] <$> obj Aeson..:? "image_urls" else pure []
+    maskImageUrl <- if editing then textOption obj "mask_image_url" else pure Nothing
+    quality <- textOption obj "quality"
+    size <- textOption obj "size"
+    background <- textOption obj "background"
+    moderation <- textOption obj "moderation"
+    outputFormat <- fmap Text.toLower <$> textOption obj "output_format"
+    frameCount <- if editing then pure Nothing else obj Aeson..:? "frame_count"
+    frameDurationMs <- if editing then pure Nothing else obj Aeson..:? "frame_duration_ms"
+    let options = LLM.ImageRequestOptions{quality, size, background, moderation, outputFormat, frameCount, frameDurationMs}
+        -- Provider defaults are resolved by the transport; validate explicit controls here.
+        validationOptions = options{LLM.outputFormat = outputFormat <|> Just "gif"}
+    either (fail . Text.unpack) pure (LLM.validateImageRequestOptions (editing && isJust outputFormat) validationOptions)
+    pure ImageArgs{prompt, imageUrls, maskImageUrl, options}
+  where
+    fields =
+      [ fieldText "prompt" "Image instruction. Include subject, style, text, and constraints; for edits describe what to preserve. For GIF generation describe motion and the desired loop."
+      , fieldText "quality" "Optional provider-supported quality: low, medium, high, xhigh, max, auto, standard, or hd."
+      , fieldText "size" "Optional provider-supported size, e.g. 1024x1024 or auto. GIF dimensions describe each frame and must be multiples of 16; auto lets the API fit its pixel budget."
+      , fieldText "background" "Optional provider-supported background: transparent, opaque, or auto."
+      , fieldText "moderation" "Optional provider-supported moderation: auto or low."
+      , fieldText "output_format" (if editing then "Optional output format: png, jpeg, or webp. GIF output is not supported for editing." else "Optional output format: png, jpeg, webp, or gif. Animated GIF output requires a supporting Image API model such as GPT Image 2.6.")
+      ] <> if editing then
+        [ fieldTextArray "image_urls" "Optional input image URLs or data references (up to 16). Omit to use attached images. Supports base64, https://, or file://."
+        , fieldText "mask_image_url" "Optional explicit mask matching the first input image size and format, with an alpha channel."
+        ] else
+        [ fieldInteger "frame_count" "GIF only: 2–64 frames; API default 9."
+        , fieldInteger "frame_duration_ms" "GIF only: 20–2000 milliseconds per frame, rounded by the API to 10 ms; default 200."
+        ]
+
+textOption :: Aeson.Object -> Aeson.Key -> AesonTypes.Parser (Maybe Text)
+textOption obj key =
+  (>>= nonEmptyText) <$> obj Aeson..:? key
 
 cleanImageUrls :: [Text] -> [Text]
 cleanImageUrls =
   filter (not . Text.null) . map Text.strip
 
-editImageInputRefs :: Context -> EditImageArgs -> [Text]
+editImageInputRefs :: Context -> ImageArgs -> [Text]
 editImageInputRefs context editArgs =
   if null editArgs.imageUrls
     then contextDefaultImageUrls context
