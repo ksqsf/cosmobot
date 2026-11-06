@@ -394,7 +394,7 @@ Todos are scoped by `(platform,senderId)`:
 
 - `!todo <task>`: add a todo item
 - `!list`
-- `!done <id>`
+- `!done <id>...`
 - `!rm <id1> <id2> ...`
 - `!clear`
 

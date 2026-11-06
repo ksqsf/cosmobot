@@ -29,6 +29,7 @@ main =
   defaultMain $
     testGroup "scratchpad"
       [ effTestCase "todo command flow" testScratchpadTodoFlow
+      , effTestCase "done accepts multiple indices" testScratchpadMultipleDone
       , effTestCase "todo lists are scoped by sender" testScratchpadSenderIsolation
       , effTestCase "todo list persists through SQLite" testScratchpadPersistence
       , effTestCase "invalid commands reply with usage or missing item" testScratchpadInvalidCommands
@@ -61,6 +62,27 @@ testScratchpadTodoFlow = withScratchpadStore "flow" \store -> do
     , "- [ ] 1. write tests\n"
     , "已清空 todo list。"
     , "todo list 为空。"
+    ]
+
+testScratchpadMultipleDone :: (Concurrent :> es, FileSystem :> es, IOE :> es, Prim :> es) => Eff es ()
+testScratchpadMultipleDone = withScratchpadStore "multiple-done" \store -> do
+  replies <- IORef.newIORef ([] :: [Text])
+  for_ ["first", "second", "third"] \body ->
+    runScratchpad store replies (message ("!todo " <> body))
+  runScratchpad store replies (messageFrom "201" "!todo other sender")
+  IORef.writeIORef replies []
+  runScratchpad store replies (message "!done 3 0 1 4")
+  runScratchpad store replies (message "!list")
+  runScratchpad store replies (message "!done 1 nope\t2 2")
+  runScratchpad store replies (message "!list")
+  runScratchpad store replies (messageFrom "201" "!list")
+  actual <- IORef.readIORef replies
+  liftIO $ actual @?=
+    [ "已完成 #3: third\n没有编号 0 的 todo。\n已完成 #1: first\n没有编号 4 的 todo。"
+    , "- [X] 1. first\n- [ ] 2. second\n- [X] 3. third\n"
+    , "已完成 #1: first\n已完成 #2: second\n已完成 #2: second"
+    , "- [X] 1. first\n- [X] 2. second\n- [X] 3. third\n"
+    , "- [ ] 1. other sender\n"
     ]
 
 testScratchpadSenderIsolation :: (Concurrent :> es, FileSystem :> es, IOE :> es, Prim :> es) => Eff es ()
@@ -99,8 +121,8 @@ testScratchpadInvalidCommands = withScratchpadStore "invalid-commands" \store ->
   actual <- IORef.readIORef replies
   liftIO $
     actual @?=
-    [ "用法：!done <todo编号>"
-    , "用法：!done <todo编号>"
+    [ "用法：!done <编号1> <编号2> ..."
+    , "用法：!done <编号1> <编号2> ..."
     , "已添加 #1: only task"
     , "没有编号 2 的 todo。"
     , "用法：!rm <编号1> <编号2> ..."

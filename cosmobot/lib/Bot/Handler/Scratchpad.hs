@@ -87,7 +87,7 @@ scratchpadRoute commandText commandKind =
 scratchpadHelp :: ScratchpadCommand -> RouteHelp
 scratchpadHelp = \case
   TodoCommand -> RouteHelp "!todo [text]" "Add a todo, or list todos when text is omitted."
-  DoneCommand -> RouteHelp "!done <id>" "Mark a todo as done."
+  DoneCommand -> RouteHelp "!done <id>..." "Mark todos as done."
   ListCommand -> RouteHelp "!list" "List todos."
   ClearCommand -> RouteHelp "!clear" "Clear all todos."
   RemoveCommand -> RouteHelp "!rm <id>..." "Remove todos by number."
@@ -135,17 +135,19 @@ handleDone
   -> Text
   -> Eff es ()
 handleDone platformKey senderKey message args =
-  case parseSingleIndex args of
-    Nothing ->
-      void $ Chat.replyTo message "用法：!done <todo编号>"
-    Just todoIndex -> do
+  case parseIndices args of
+    [] ->
+      void $ Chat.replyTo message "用法：!done <编号1> <编号2> ..."
+    indices -> do
       todos <- loadTodoList platformKey senderKey
-      case todoAt todoIndex todos of
-        Nothing ->
-          void $ Chat.replyTo message [i|没有编号 #{todoIndex} 的 todo。|]
-        Just todo -> do
-          markTodoDone platformKey senderKey todo
-          void $ Chat.replyTo message ("已完成 #" <> show todoIndex <> ": " <> todo.value.body)
+      results <- forM indices \todoIndex ->
+        case todoAt todoIndex todos of
+          Nothing ->
+            pure [i|没有编号 #{todoIndex} 的 todo。|]
+          Just todo -> do
+            markTodoDone platformKey senderKey todo
+            pure ("已完成 #" <> show todoIndex <> ": " <> todo.value.body)
+      void $ Chat.replyTo message (Text.intercalate "\n" results)
 
 handleClear
   :: (Chat.Chat :> es, Storage.Storage :> es)
@@ -272,12 +274,6 @@ todoAt :: Int -> [StoredTodo] -> Maybe StoredTodo
 todoAt todoIndex todos
   | todoIndex <= 0 = Nothing
   | otherwise = viaNonEmpty head (drop (todoIndex - 1) todos)
-
-parseSingleIndex :: Text -> Maybe Int
-parseSingleIndex args =
-  case parseIndices args of
-    [todoIndex] -> Just todoIndex
-    _ -> Nothing
 
 parseIndices :: Text -> [Int]
 parseIndices =
