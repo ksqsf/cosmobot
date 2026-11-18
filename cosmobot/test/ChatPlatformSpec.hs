@@ -1115,6 +1115,10 @@ testMatrixMarkdownRendersCustomHtml =
       Text.unlines
         [ "**hi** and `code`"
         , ""
+        , "**sum** \\[\\sum_{k=1}^n\n k\\] and \\(1/\\pi\\) and `\\(literal\\)`"
+        , ""
+        , "$E=mc^2$ and $$a<b$$ and `$x$`"
+        , ""
         , "~~old~~"
         , ""
         , "- [x] done"
@@ -1126,6 +1130,8 @@ testMatrixMarkdownRendersCustomHtml =
     expected =
       Text.intercalate "\n"
         [ "<p><strong>hi</strong> and <code>code</code></p>"
+        , "<p><strong>sum</strong> <span data-mx-maths=\"\\sum_{k=1}^n\nk\"><code>\\sum_{k=1}^n\nk</code></span> and <span data-mx-maths=\"1/\\pi\"><code>1/\\pi</code></span> and <code>\\(literal\\)</code></p>"
+        , "<p><span data-mx-maths=\"E=mc^2\"><code>E=mc^2</code></span> and <span data-mx-maths=\"a&lt;b\"><code>a&lt;b</code></span> and <code>$x$</code></p>"
         , "<p><del>old</del></p>"
         , "<ul class=\"task-list\">"
         , "<li><input type=\"checkbox\" disabled=\"\" checked=\"\" />done"

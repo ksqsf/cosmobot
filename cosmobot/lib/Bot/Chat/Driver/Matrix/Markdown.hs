@@ -19,6 +19,8 @@ where
 
 import Bot.Prelude
 import Commonmark
+import Commonmark.TokParsers (anyTok, symbol)
+import qualified Text.Parsec as Parsec
 import Commonmark.Extensions
 import qualified Data.Char as Char
 import qualified Data.Map.Strict as Map
@@ -108,7 +110,24 @@ matrixToUserUrl userId =
 
 matrixMarkdownSyntax :: SyntaxSpec Identity (Html ()) (Html ())
 matrixMarkdownSyntax =
-  gfmExtensions <> mathSpec <> footnoteSpec <> defaultSyntaxSpec
+  gfmExtensions <> matrixMath <> footnoteSpec <> defaultSyntaxSpec
+  where
+    matrixMath = htmlMath
+      { syntaxInlineParsers = backslashMath : map (fmap (matrixMathSpan . toPlainText)) (syntaxInlineParsers htmlMath)
+      }
+    htmlMath :: SyntaxSpec Identity (Html ()) (Html ())
+    htmlMath = mathSpec
+
+    backslashMath = Parsec.try do
+      _ <- symbol '\\'
+      closer <- (')' <$ symbol '(') <|> (']' <$ symbol '[')
+      let end = Parsec.try (symbol '\\' *> symbol closer)
+          -- Consume escaped pairs together so a literal backslash cannot close math.
+          chunk = ((:) <$> symbol '\\' <*> (pure <$> anyTok)) <|> (pure <$> anyTok)
+      matrixMathSpan . untokenize . concat <$> Parsec.manyTill chunk end
+
+    matrixMathSpan latex =
+      addAttribute ("data-mx-maths", latex) (htmlInline "span" (Just (code latex)))
 
 nonEmptyText :: Text -> Maybe Text
 nonEmptyText text =
