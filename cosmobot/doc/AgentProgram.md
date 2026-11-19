@@ -189,6 +189,25 @@ reduce large intermediate values before returning to the model. Nested results
 remain observable to host middleware, while the outer `py` result alone enters
 the model transcript.
 
+`defaultRuntimeWithStrategy` installs `ToolTiming` middleware; `agentStream` only
+executes the supplied runtime. The runtime factories remain pure and accept a
+per-run `ToolTimings` handle, allocated by `withRunObserved` (or explicitly by
+custom callers). Never share that handle between independent runs.
+
+`ToolTiming` measures each completed ordinary/control call using the
+monotonic `Bot.Effect.Clock` capability. Transcript tool messages receive a trailing
+`[tool_call.elapsed_time: 1.237s]` line (seconds, truncated to milliseconds).
+Timing includes the call's middleware and failure recovery; parallel calls have
+independent durations. Interrupted calls do not receive completion timing.
+The annotation is added before transcript snapshots and compaction, which retain
+it outside the compacted body in both immediate and durable views.
+
+Raw `ToolResult` values, failure classifications, images, and Python nested-tool
+responses are unchanged: `json.loads(result['content'])` still works for JSON
+returned by a nested tool. Transcript message text, however, now contains the
+annotation and must not be parsed as bare JSON. Nested Python calls do not add
+extra transcript messages; only the outer `py` completion receives an annotation.
+
 Python controls composition; the host controls authority. The worker API
 contains the exposed ordinary tools, while program-control operations,
 `AgentEvent` construction, and Haskell continuations remain host-owned. Nested

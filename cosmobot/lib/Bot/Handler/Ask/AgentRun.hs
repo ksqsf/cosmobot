@@ -40,6 +40,7 @@ import qualified Bot.Effect.Typst as Typst
 import Bot.Handler.Ask.Config
 import qualified Bot.Memory as MemoryStore
 import qualified Bot.Plugin.Tool as PluginTool
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import qualified Effectful.Concurrent.MVar as MVar
 import Bot.Storage.Thread
@@ -76,6 +77,7 @@ runAskAgentThread
      , Timeout :> es
      , Process :> es
      , FileSystem :> es
+     , Clock.Clock :> es
      , IOE :> es
      )
   => Agent.ToolConfig

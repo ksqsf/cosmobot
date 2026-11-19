@@ -84,6 +84,8 @@ import Bot.Agent.Middleware.ToolEmittedMessage
   , withLinkingToolEmittedMessagesToThread
   , withRecordingToolSelfMessages
   )
+import Bot.Agent.Middleware.ToolTiming (ToolTimings, newToolTimings, withToolTiming)
+import qualified Bot.Effect.Clock as Clock
 import Bot.Agent.Middleware.ToolReplyNormalization
   ( withNormalizingToolReplies
   )
@@ -163,6 +165,7 @@ withRun
      , KatipE :> es
      , Prim :> es
      , Concurrent :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )
@@ -186,6 +189,7 @@ withRunObserved
      , KatipE :> es
      , Prim :> es
      , Concurrent :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )
@@ -199,10 +203,10 @@ withRunObserved
   -> Eff es a
 withRunObserved observe maxTurns contextStrategy contextTokenThreshold context tools use = do
   baseRuntime <- startRuntime maxTurns context tools
+  timings <- newToolTimings
   let observer event = AgentAudit.agentAuditObserver event <* observe event
-  AgentEffect.withRun
-    (defaultRuntimeWithStrategy observer contextStrategy contextTokenThreshold baseRuntime)
-    (\runtime -> withStructuredChildren runtime use)
+      runtime = defaultRuntimeWithStrategy timings observer contextStrategy contextTokenThreshold baseRuntime
+  AgentEffect.withRun runtime (\configured -> withStructuredChildren configured use)
 
 agentStream
   :: (LLM.LLM :> es, Concurrent :> es, KatipE :> es)
@@ -236,22 +240,25 @@ newAgentRunId = do
   pure ("agent-" <> TextEncoding.decodeUtf8 (Base64URL.encodeUnpadded bytes))
 
 defaultRuntime
-  :: (Chat.Chat :> es, Concurrency.Concurrency :> es, LLM.LLM :> es, Media.Media :> es, KatipE :> es, Prim :> es, EffectfulResource.Resource :> es)
-  => Observer ObservationContext (Eff es)
+  :: (Clock.Clock :> es, Concurrent :> es, Chat.Chat :> es, Concurrency.Concurrency :> es, LLM.LLM :> es, Media.Media :> es, KatipE :> es, Prim :> es, EffectfulResource.Resource :> es)
+  => ToolTimings
+  -> Observer ObservationContext (Eff es)
   -> Int
   -> BotRuntime '[ObservationContext, EventObservation es, ToolResultObservation es] (Eff es)
   -> BotRuntime '[] (Eff es)
-defaultRuntime observer compactionTokenThreshold =
-  defaultRuntimeWithStrategy observer ContextCompaction compactionTokenThreshold
+defaultRuntime timings observer compactionTokenThreshold =
+  defaultRuntimeWithStrategy timings observer ContextCompaction compactionTokenThreshold
 
 defaultRuntimeWithStrategy
-  :: (Chat.Chat :> es, Concurrency.Concurrency :> es, LLM.LLM :> es, Media.Media :> es, KatipE :> es, Prim :> es, EffectfulResource.Resource :> es)
-  => Observer ObservationContext (Eff es)
+  :: (Clock.Clock :> es, Concurrent :> es, Chat.Chat :> es, Concurrency.Concurrency :> es, LLM.LLM :> es, Media.Media :> es, KatipE :> es, Prim :> es, EffectfulResource.Resource :> es)
+  => ToolTimings
+  -> Observer ObservationContext (Eff es)
   -> ContextStrategy
   -> Int
   -> BotRuntime '[ObservationContext, EventObservation es, ToolResultObservation es] (Eff es)
   -> BotRuntime '[] (Eff es)
-defaultRuntimeWithStrategy observer contextStrategy contextTokenThreshold =
+defaultRuntimeWithStrategy timings observer contextStrategy contextTokenThreshold =
+  withToolTiming Clock.monotonicNanoseconds timings .
   ( withLogContext
   . withContinuations
   . withToolLimit isResumeTransfer

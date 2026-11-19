@@ -23,6 +23,7 @@ import qualified Bot.Effect.Concurrency as Concurrency
 import qualified Bot.Effect.LLM as LLM
 import qualified Bot.Effect.Media as Media
 import qualified Bot.LLM.Types as LLMTypes
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -53,6 +54,7 @@ transcriptTool
      , KatipE :> es
      , Concurrent :> es
      , Prim :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )
@@ -70,6 +72,7 @@ transcriptToolWith
      , KatipE :> es
      , Concurrent :> es
      , Prim :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )
@@ -137,6 +140,7 @@ runCall
      , KatipE :> es
      , Concurrent :> es
      , Prim :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )
@@ -171,6 +175,7 @@ recursiveQuery
      , KatipE :> es
      , Concurrent :> es
      , Prim :> es
+     , Clock.Clock :> es
      , IOE :> es
      , EffectfulResource.Resource :> es
      )

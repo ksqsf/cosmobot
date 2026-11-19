@@ -26,6 +26,9 @@ import qualified Bot.Effect.Concurrency as Concurrency
 import qualified Bot.Effect.Resource as Resource
 import qualified Bot.Effect.Storage as Storage
 import Bot.Handler.Resource (removeResources, renderResources, resourceIds)
+import qualified Bot.Effect.Clock as Clock
+import qualified Bot.System.Clock as Clock
+import qualified Bot.Agent.Middleware.ToolTiming as ToolTiming
 import Bot.Prelude
 import Bot.Util.Time (secondsToMicroseconds)
 import qualified Bot.Resource as ResourceManager
@@ -334,7 +337,7 @@ testPythonAgentFullStack = runManagedPython do
         ]
     , LLM.chatAnswer ""
         [ LLM.ToolCall "python-outer" PythonTools.runPythonToolName
-            "{\"code\":\"import cosmobot\\na = cosmobot.run_tool('python_first', {})\\nb = cosmobot.run_tool('python_second', {})\\ncosmobot.complete(a['content'] + '+' + b['content'])\"}"
+            "{\"code\":\"import cosmobot, json\\na = cosmobot.run_tool('python_first', {})\\nb = cosmobot.run_tool('python_second', {})\\ncosmobot.complete(json.loads(a['content'])['value'] + '+' + b['content'])\"}"
         ]
     , LLM.chatAnswer "resumed" []
     ]
@@ -345,7 +348,7 @@ testPythonAgentFullStack = runManagedPython do
       tools =
         [ MetaTools.toolEnableTool
         , PythonTools.runPythonTool
-        , recorded "python_first" "one"
+        , recorded "python_first" "{\"value\":\"one\"}"
         , recorded "python_second" "two"
         ]
       context = AgentTypes.Context
@@ -395,7 +398,9 @@ testPythonAgentFullStack = runManagedPython do
             (\runTools message owner request ->
               Python.runPython owner (Resource.Init message arguments) runTools request)
             runtime
-      _outputs S.:> result <- S.toList (Agent.agentStream configured (startWithUser "compose"))
+      timings <- ToolTiming.newToolTimings
+      let timed = ToolTiming.withToolTiming Clock.monotonicNanoseconds timings configured
+      _outputs S.:> result <- S.toList (Agent.agentStream timed (startWithUser "compose"))
       executed <- IORef.readIORef executions
       liftIO $ do
         executed @?= ["python_first", "python_second"]
@@ -406,7 +411,9 @@ testPythonAgentFullStack = runManagedPython do
               , message.toolCallId == Just "python-outer"
               , Just (LLM.TextContent content) <- [message.content]
               ]
-        outerResult @?= Just "one+two"
+        fmap (fst . Text.breakOn "\n[tool_call.elapsed_time: ") outerResult @?= Just "one+two"
+        assertBool "outer py result has one timing annotation" $
+          maybe False ((== 1) . Text.count "[tool_call.elapsed_time:") outerResult
 
 testPythonTerminalResponses :: Assertion
 testPythonTerminalResponses = do
@@ -1248,6 +1255,7 @@ type ManagedPythonStack =
    , Timeout
    , Prim
    , Concurrent
+   , Clock.Clock
    , IOE
    ]
 
@@ -1258,7 +1266,7 @@ runManaged action =
 
 runManagedPython :: Eff ManagedPythonStack a -> IO a
 runManagedPython action =
-  runEff $ runConcurrent $ runPrim $ runTimeout $ FileSystem.runFileSystem $ Process.runProcess $ startKatipE "resource-spec" "test" $
+  runEff $ Clock.runClock $ runConcurrent $ runPrim $ runTimeout $ FileSystem.runFileSystem $ Process.runProcess $ startKatipE "resource-spec" "test" $
     StorageSQLite.runStorageSQLitePath ":memory:" $
       ConcurrencyManager.runConcurrencyManager $ ResourceManager.runResourceManager action
 

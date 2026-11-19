@@ -32,6 +32,7 @@ import qualified Bot.Effect.Media as Media
 import qualified Bot.Effect.Resource as Resource
 import qualified Bot.Effect.Storage as Storage
 import qualified Bot.Storage.AgentTranscript as AgentTranscript
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import qualified Data.Foldable as Foldable
 import qualified Data.Sequence as Seq
@@ -131,6 +132,7 @@ sendPrompt
      , KatipE :> es
      , Prim :> es
      , Concurrent :> es
+     , Clock.Clock :> es
      , IOE :> es
      )
   => ToolCallMetadata

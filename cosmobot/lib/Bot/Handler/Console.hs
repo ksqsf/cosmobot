@@ -36,6 +36,7 @@ import qualified Bot.Effect.Storage as Storage
 import qualified Bot.Effect.Typst as Typst
 import Bot.Chat.AgentReply (AgentReply (..), streamAgentReplyWith)
 import Bot.Handler.Console.Config
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import qualified Bot.Plugin.Tool as PluginTool
 import qualified Bot.Session as Session
@@ -69,6 +70,7 @@ type HandlerEffects es =
   , FileSystem :> es
   , Fail :> es
   , Timeout :> es
+  , Clock.Clock :> es
   , IOE :> es
   )
 

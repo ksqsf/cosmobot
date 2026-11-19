@@ -10,6 +10,10 @@ import qualified Bot.Agent.Tool as AgentTool
 import qualified Bot.Agent.Tools as AgentTools
 import qualified Bot.Agent.Tools.Web as WebTools
 import qualified Bot.Agent.Core as AgentCore
+import Bot.Agent.Control (finishToolTurn)
+import qualified Bot.Agent.Runtime as CoreRuntime
+import qualified Bot.Agent.Middleware.ToolTiming as ToolTiming
+import Bot.Agent.Middleware.TranscriptSnapshot (withTranscriptSnapshots)
 import qualified Bot.Agent.Middleware.Python as PythonMiddleware
 import qualified Bot.Agent.Middleware.RecursiveTranscript as RecursiveTranscript
 import qualified Bot.Agent.Middleware.Observation as AgentObservation
@@ -97,6 +101,8 @@ import qualified Bot.Util.HList as HList
 import qualified Control.Exception as Exception
 import qualified Bot.LLM.Types as LLMTypes
 import qualified Bot.Storage.AgentTranscript as AgentTranscript
+import qualified Bot.Effect.Clock as Clock
+import qualified Bot.System.Clock as Clock
 import Bot.Prelude
 import qualified Bot.Chat.Driver.Telegram.Protocol as TelegramProtocol
 import qualified Data.Aeson as Aeson
@@ -158,6 +164,7 @@ type AgentStack =
    , Concurrency.Concurrency
    , StorageEffect.Storage
    , KatipE
+   , Clock.Clock
    , Prim
    , Fail
    , Concurrent
@@ -350,6 +357,9 @@ main =
       , testCase "agent audit storage omits large tool results" testAgentAuditStorageOmitsLargeToolResults
       , testCase "agent omits large tool results only after one model turn consumes them" testAgentOmitsLargeToolResultAfterOneModelTurnConsumesIt
       , testCase "agent hard-limits immediate tool results" testAgentHardLimitsImmediateToolResults
+      , testCase "agent stream does not install timing policy" testAgentStreamWithoutTiming
+      , testCase "tool timing preserves per-call outcomes and cancellation" testToolTiming
+      , testCase "tool timing survives compaction boundaries" testToolTimingCompaction
       , testCase "agent audit records structured tool failure category" testAgentAuditRecordsStructuredToolFailureCategory
       , testCase "chat answer JSON remains object compatible" testChatAnswerJsonRemainsObjectCompatible
       , testCase "reply body parses structured content" testReplyBodyParsesStructuredContent
@@ -481,7 +491,7 @@ testPythonNestedRegistryDispatch = do
       dynamicTool =
         AgentTool.hideUnlessM (\_ _ _ -> liftIO (IORef.readIORef visible))
         . AgentTool.withDescription "Visible for the frozen model turn."
-        $ AgentTool.tool "python_dynamic" AgentTool.noArguments (pure (Agent.toolText "dynamic-ran"))
+        $ AgentTool.tool "python_dynamic" AgentTool.noArguments (pure (Agent.toolText "{\"value\":42}"))
       deniedTool :: BotTool (Eff AgentStack)
       deniedTool =
         AgentTool.allowWhen (const False)
@@ -497,13 +507,16 @@ testPythonNestedRegistryDispatch = do
         pure (PythonProgram.PythonCompleted "nested complete")
   transcript <- runAgentWith answers (ChatMock Nothing Nothing Nothing) do
     runtime <- startTestRuntime 3 agentContext [PythonTools.runPythonTool, dynamicTool, deniedTool]
-    let pythonRuntime = PythonMiddleware.withPythonRunner interpreter runtime
+    timings <- ToolTiming.newToolTimings
+    let pythonRuntime = ToolTiming.withToolTiming Clock.monotonicNanoseconds timings (PythonMiddleware.withPythonRunner interpreter runtime)
     _outputs S.:> result <- S.toList (Agent.agentStream pythonRuntime (startWithEnabledTools ["special"] "compose"))
     pure result.transcript
   Just (dynamicResult :| [deniedResult]) <- IORef.readIORef nestedResults
-  AgentTypes.toolResultContent dynamicResult @?= "dynamic-ran"
+  AgentTypes.toolResultContent dynamicResult @?= "{\"value\":42}"
+  Aeson.eitherDecodeStrict' (TextEncoding.encodeUtf8 (AgentTypes.toolResultContent dynamicResult))
+    @?= Right (Aeson.object ["value" Aeson..= (42 :: Int)])
   fmap (.category) (AgentTypes.toolResultFailure deniedResult) @?= Just AgentTypes.PermissionDenied
-  toolOutputs transcript @?= ["nested complete"]
+  assertTimedToolOutputs transcript ["nested complete"]
   assertBool "nested calls must not add assistant/tool transcript entries" $
     null
       [ call
@@ -632,8 +645,10 @@ testPythonResourceContinuation = do
           liftIO $ AgentTypes.toolResultContent (head results) @?= "nested result"
           pure (PythonProgram.PythonCompleted "resource complete")
     runtime <- startTestRuntime 3 agentContext [PythonTools.runPythonTool, nestedTool]
+    timings <- ToolTiming.newToolTimings
+    let configured = ToolTiming.withToolTiming Clock.monotonicNanoseconds timings (PythonMiddleware.withPythonRunner interpreter runtime)
     _outputs S.:> result <- S.toList $ Agent.agentStream
-      (PythonMiddleware.withPythonRunner interpreter runtime)
+      configured
       (startWithEnabledTools ["special"] $ Text.unlines
         [ "import cosmobot"
         , "result = cosmobot.run_tool('python_protocol_marker', {})"
@@ -642,7 +657,7 @@ testPythonResourceContinuation = do
         ])
     pure result.transcript
   IORef.readIORef seen >>= (@?= ["ran"])
-  toolOutputs transcript @?= ["resource complete"]
+  assertTimedToolOutputs transcript ["resource complete"]
   assertBool "the existing continuation consumed the second model answer" . null =<< IORef.readIORef answers
 
 testPythonRejectsProgramControls :: IO ()
@@ -1791,7 +1806,7 @@ testAddReactionTool = do
         operation -> passthrough localEnv operation) $
         runTestAgent 4 agentContext AgentTools.defaultTools (startWithEnabledTools ["chat"] "react")
     IORef.readIORef calls >>= (@?= [(testMessage.chatId, fromMaybe "missing" ((textMessageId <$> target) <|> testMessage.messageId), reaction)])
-    toolOutputs transcript @?= ["Reaction added."]
+    assertTimedToolOutputs transcript ["Reaction added."]
   answers <- IORef.newIORef
     [ chatAnswer "" [toolCall "call-1" "add_reaction" (Aeson.object ["reaction" Aeson..= ("👍" :: Text)])]
     , chatAnswer "failed" []
@@ -1817,7 +1832,7 @@ testUserAvatarToolQueriesChatEffect = do
   (answer, transcript) <- runAgentWith answers (ChatMock (Just replies) (Just "44") (Just avatar)) do
     runAgentWithToolMessageCapture 4 agentContext AgentTools.defaultTools (startWithEnabledTools ["chat"] "avatar?") recorded remembered
   answer @?= "found"
-  Text.unlines (toolOutputs transcript) @?= jsonText avatar <> "\n"
+  assertTimedToolOutputs transcript [jsonText avatar]
   imageContextUrls transcript @?= ["https://example.test/avatar.jpg"]
   -- The avatar tool should emit the avatar as a chat image, not only return JSON to the model.
   IORef.readIORef replies >>= (@?= ["[image] https://example.test/avatar.jpg"])
@@ -1834,7 +1849,7 @@ testUserAvatarToolRequiresUserId = do
   (answer, transcript) <- runAgentWith answers (ChatMock (Just replies) (Just "44") Nothing) do
     runTestAgent 4 agentContext AgentTools.defaultTools (startWithEnabledTools ["chat"] "avatar?")
   answer @?= "rejected"
-  Text.unlines (toolOutputs transcript) @?= "Error in $: key \"user_id\" not found\n"
+  assertTimedToolOutputs transcript ["Error in $: key \"user_id\" not found"]
   IORef.readIORef replies >>= (@?= [])
 
 testUserAvatarToolRejectsZeroUserId :: IO ()
@@ -1847,7 +1862,7 @@ testUserAvatarToolRejectsZeroUserId = do
   (answer, transcript) <- runAgentWith answers (ChatMock (Just replies) (Just "44") Nothing) do
     runTestAgent 4 agentContext AgentTools.defaultTools (startWithEnabledTools ["chat"] "avatar?")
   answer @?= "rejected"
-  Text.unlines (toolOutputs transcript) @?= "Error in $: user_id must not be 0.\n"
+  assertTimedToolOutputs transcript ["Error in $: user_id must not be 0."]
   IORef.readIORef replies >>= (@?= [])
 
 testTypstToImageToolRendersAndSendsImage :: IO ()
@@ -2649,7 +2664,8 @@ testAgentCompactsOldTranscriptContextBeforeModelTurn = do
         (enabledPrefix <> Seq.singleton oldReply <> Seq.fromList [LLM.userText [i|message #{index}|] | index <- [2 .. 51 :: Int]])
   records <- runAgentCapturingMessages captured answers (ChatMock Nothing Nothing Nothing) do
     agentRun <- startTestRuntime 4 agentContext AgentTools.defaultTools
-    let program = Agent.defaultRuntime AgentAudit.agentAuditObserver 1000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000 agentRun
     _ <- S.mapM_ (\_ -> pure ()) (Agent.agentStream program longTranscript)
     AgentAudit.queryRunAudit (Agent.runIdOf agentRun)
   requests <- IORef.readIORef captured
@@ -2720,9 +2736,9 @@ testRecursiveTranscriptRecordsEveryFlush = do
         ])
   records <- runAgentWith answers (ChatMock Nothing Nothing Nothing) do
     runtime <- startTestRuntime 2 agentContext [noop]
-    _ <- S.toList $ Agent.agentStream
-      (Agent.defaultRuntimeWithStrategy AgentAudit.agentAuditObserver AgentTypes.RecursiveTranscript 1 runtime)
-      canonical
+    timings <- ToolTiming.newToolTimings
+    let configured = Agent.defaultRuntimeWithStrategy timings AgentAudit.agentAuditObserver AgentTypes.RecursiveTranscript 1 runtime
+    _ <- S.toList $ Agent.agentStream configured canonical
     AgentAudit.queryRecentAuditRecords 20
   let flushCount = length
         [ ()
@@ -2794,9 +2810,9 @@ testRecursiveTranscriptChildReadsHiddenEvidence = do
         ])
   _ <- runAgentCapturingMessages captured answers (ChatMock Nothing Nothing Nothing) do
     runtime <- startTestRuntime 6 agentContext [TranscriptTools.transcriptTool]
-    _ S.:> result <- S.toList $ Agent.agentStream
-      (Agent.defaultRuntimeWithStrategy AgentAudit.agentAuditObserver AgentTypes.RecursiveTranscript 1 runtime)
-      canonical
+    timings <- ToolTiming.newToolTimings
+    let configured = Agent.defaultRuntimeWithStrategy timings AgentAudit.agentAuditObserver AgentTypes.RecursiveTranscript 1 runtime
+    _ S.:> result <- S.toList $ Agent.agentStream configured canonical
     pure result.finalText
   requests <- IORef.readIORef captured
   case requests of
@@ -2880,7 +2896,8 @@ testAgentAnnouncesContextCompaction = do
         Transcript (Seq.fromList [LLM.userText [i|message #{index}|] | index <- [1 .. 51 :: Int]])
   _ <- runAgentWith answers (ChatMock (Just replies) (Just "46") Nothing) do
     agentRun <- startTestRuntime 4 agentContext AgentTools.defaultTools
-    let program = Agent.defaultRuntime AgentAudit.agentAuditObserver 1000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000 agentRun
     _ <- S.mapM_ (\_ -> pure ()) (Agent.agentStream program longTranscript)
     pure ()
   sent <- IORef.readIORef replies
@@ -2909,7 +2926,8 @@ testAgentResumesNestedContinuations = do
   captured <- IORef.newIORef ([] :: [[LLM.ChatMessage]])
   ((answer, transcript), toolUses) <- runAgentCapturingMessages captured answers (ChatMock Nothing Nothing Nothing) do
     agentRun <- startTestRuntime 6 agentContext AgentTools.defaultTools
-    let program = Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     outputs S.:> result <- S.toList (Agent.agentStream program (startWithUser "explore"))
     uses <- AgentAudit.queryRecentToolUses 10
     pure ((agentOutputText outputs, result.transcript), uses)
@@ -3196,9 +3214,8 @@ testAgentSteeringContinuesAfterFinalAnswer = do
             , Agent.drain = liftIO (popSteering [] drains)
             , Agent.complete = liftIO (popSteering Nothing completions)
             }
-        program =
-          Agent.withSteering steering $
-            Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.withSteering steering $ Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     streamOutputs S.:> result <- S.toList (Agent.agentStream program (startWithUser "start"))
     pure (streamOutputs, result.transcript)
   length [() | Agent.ReplyBoundary <- outputs] @?= 1
@@ -3233,11 +3250,10 @@ testAgentSteeringPreservesModelMiddleware = do
                 liftIO $ IORef.modifyIORef' counter (+ 1)
                 runtime.aroundModelTurn context agentState action
             }
-        program =
-          countModelTurns outsideTurns
-            . Agent.withSteering steering
-            . countModelTurns insideTurns
-            $ Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program =
+          (countModelTurns outsideTurns . Agent.withSteering steering . countModelTurns insideTurns)
+            $ Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     void $ S.toList (Agent.agentStream program (startWithUser "start"))
   IORef.readIORef outsideTurns >>= (@?= 2)
   IORef.readIORef insideTurns >>= (@?= 2)
@@ -3259,9 +3275,8 @@ testAgentSteeringWaitsForToolResults = do
             , Agent.drain = liftIO (popSteering [] drains)
             , Agent.complete = liftIO (popSteering Nothing completions)
             }
-        program =
-          Agent.withSteering steering $
-            Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.withSteering steering $ Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     streamOutputs S.:> _ <- S.toList (Agent.agentStream program (startWithUser "start"))
     pure streamOutputs
   length [() | Agent.ReplyBoundary <- outputs] @?= 0
@@ -3292,9 +3307,8 @@ testAgentSteeringClearsContinuations = do
             , Agent.drain = liftIO (popSteering [] drains)
             , Agent.complete = liftIO (popSteering Nothing completions)
             }
-        program =
-          Agent.withSteering steering $
-            Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.withSteering steering $ Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     void $ S.toList (Agent.agentStream program (startWithUser "start"))
   requests <- IORef.readIORef captured
   case requests of
@@ -3437,7 +3451,7 @@ testLoadSkillLoadsAdvertisedSkillInstructions = withTempDir "skills-test" \skill
         , Just (LLM.TextContent content) <- [message.content]
         ]
       assertBool "unadvertised name is rejected" $ or
-        [ content == "Skill not found."
+        [ toolOutputBody content == "Skill not found."
         | message <- thirdRequest
         , message.role == "tool"
         , Just (LLM.TextContent content) <- [message.content]
@@ -3492,7 +3506,8 @@ testAgentAuditRecordsToolEvents = do
   fetches <- IORef.newIORef (0 :: Int)
   (toolUses, records) <- runAgentWith answers (ChatMock Nothing Nothing Nothing) do
     agentRun <- startTestRuntime 4 (agentContext{Agent.toolConfig = Agent.defaultToolConfig{Agent.webFetch = True}}) [fakeWebFetchTool fetches]
-    let program = Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     _ <- S.mapM_ (\_ -> pure ()) (Agent.agentStream program (startWithUser "fetch it"))
     (,) <$> AgentAudit.queryRecentToolUses 10 <*> AgentAudit.queryRecentAuditRecords 10
   case toolUses of
@@ -4041,7 +4056,9 @@ testAgentAuditStorageOmitsLargeToolResults =
               . Chat.runChatWith NoopChatDriver
       runResult <- runEff $ runStack do
         agentRun <- startTestRuntime 4 agentContext [largeAuditResultTool toolResultText]
-        void $ S.toList (Agent.agentStream (Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun) (startWithUser "audit large result"))
+        timings <- ToolTiming.newToolTimings
+        let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
+        void $ S.toList (Agent.agentStream program (startWithUser "audit large result"))
         uses <- AgentAudit.queryRecentToolUses 10
         mediaEntries <- Media.listMediaEntries 10
         pure (uses, mediaEntries)
@@ -4112,6 +4129,101 @@ testAgentOmitsLargeToolResultAfterOneModelTurnConsumesIt = do
     other ->
       assertFailure [i|expected one continuation LLM request, got #{length other}|]
 
+testAgentStreamWithoutTiming :: IO ()
+testAgentStreamWithoutTiming = do
+  answers <- IORef.newIORef
+    [ chatAnswer "" [toolCall "untimed" "plain" (Aeson.object [])]
+    , chatAnswer "done" []
+    ]
+  transcript <- runAgentWith answers (ChatMock Nothing Nothing Nothing) do
+    let plain = AgentTool.tool "plain" AgentTool.noArguments (pure (Agent.toolText "raw result"))
+    runtime <- startTestRuntime 3 agentContext [plain]
+    _ S.:> result <- S.toList (Agent.agentStream runtime (startWithUser "no middleware"))
+    pure result.transcript
+  toolOutputs transcript @?= ["raw result"]
+
+testToolTiming :: IO ()
+testToolTiming = do
+  answers <- IORef.newIORef []
+  runAgentWith answers (ChatMock Nothing Nothing Nothing) do
+    now <- liftIO $ IORef.newIORef (0 :: Word64)
+    saved <- liftIO $ IORef.newIORef (startWithUser "unsaved")
+    base <- startTestRuntime 4 agentContext []
+    timings <- ToolTiming.newToolTimings
+    let runtime@AgentCore.Runtime{aroundToolTurn = timedTurn} = ToolTiming.withToolTiming (liftIO $ IORef.readIORef now) timings
+          (withTranscriptSnapshots (liftIO . IORef.writeIORef saved) base)
+    startedA <- MVar.newEmptyMVar
+    startedB <- MVar.newEmptyMVar
+    finishA <- MVar.newEmptyMVar
+    finishB <- MVar.newEmptyMVar
+    let a = toolCall "a" "fast" (Aeson.object [])
+        b = toolCall "b" "slow" (Aeson.object [])
+        request calls = AgentCore.ToolRequest
+          { agentState = CoreRuntime.initialState (startWithUser "timing")
+          , answered = startWithUser "timing"
+          , toolContent = ""
+          , toolCalls = calls
+          }
+        failure = AgentTypes.permanentArgumentFailure "invalid" "details"
+    fast <- Async.async $ runtime.aroundToolCall 1 a HList.HNil do
+      MVar.putMVar startedA ()
+      MVar.takeMVar finishA
+      pure (AgentTypes.toolTextWithImages "fast result" ["image"])
+    slow <- Async.async $ runtime.aroundControlCall 1 b HList.HNil do
+      MVar.putMVar startedB ()
+      MVar.takeMVar finishB
+      pure (AgentTypes.toolFailure failure)
+    MVar.takeMVar startedA
+    MVar.takeMVar startedB
+    liftIO $ IORef.writeIORef now 20_000_000
+    MVar.putMVar finishA ()
+    resultA <- Async.wait fast
+    liftIO $ IORef.writeIORef now 80_000_000
+    MVar.putMVar finishB ()
+    resultB <- Async.wait slow
+    (finishedState, _) <- finishToolTurn timedTurn (request (a :| [b])) (pure (resultA :| [resultB]))
+    liftIO do
+      snapshot <- IORef.readIORef saved
+      toolOutputs snapshot @?= toolOutputs finishedState.transcript
+      AgentTypes.toolResultContent resultA @?= "fast result"
+      AgentTypes.toolResultImageUrls resultA @?= ["image"]
+      fmap (.category) (AgentTypes.toolResultFailure resultB) @?= Just failure.category
+      AgentTypes.toolResultContent resultB @?= "invalid"
+      toolOutputs finishedState.transcript @?=
+        [ "fast result\n[tool_call.elapsed_time: 0.020s]"
+        , "invalid\n[tool_call.elapsed_time: 0.080s]"
+        ]
+    cancelled <- Async.async $ runtime.aroundToolCall 1 a HList.HNil do
+      MVar.putMVar startedA ()
+      MVar.takeMVar finishA
+      pure (Agent.toolText "unreachable")
+    MVar.takeMVar startedA
+    Async.cancel cancelled
+    outcome <- Async.waitCatch cancelled
+    liftIO $ assertBool "cancellation propagates" (isLeft outcome)
+    (cancelState, _) <- finishToolTurn timedTurn (request (a :| [])) (pure (Agent.toolText "placeholder" :| []))
+    liftIO $ toolOutputs cancelState.transcript @?= ["placeholder"]
+
+testToolTimingCompaction :: IO ()
+testToolTimingCompaction = runEff . Media.runMediaPassthrough $ do
+  let suffix = "\n[tool_call.elapsed_time: 1.237s]"
+  liftIO $ for_ [(0, "0.000"), (999_999, "0.000"), (1_000_000, "0.001"), (999_999_999, "0.999"), (1_000_000_000, "1.000"), (maxBound, "18446744073.709")] \(ns, seconds) ->
+    ToolResultCompaction.withToolElapsedTime ns "" @?= "\n[tool_call.elapsed_time: " <> seconds <> "s]"
+  for_ [(limit, character) | limit <- [4096, 10000], character <- ["x", "\n", "\NUL", "界"]] \(limit, character) ->
+    for_ [limit - Text.length suffix - 1, limit - Text.length suffix, limit - Text.length suffix + 1, limit - 1, limit, limit + 1] \size -> do
+      let body = Text.replicate size character
+          timed = ToolResultCompaction.withToolElapsedTime 1_237_999_999 body
+      compacted <- ToolResultCompaction.compactToolResultText limit timed
+      again <- ToolResultCompaction.compactToolResultText limit compacted
+      liftIO do
+        timed @?= body <> suffix
+        assertBool "annotation survives" (suffix `Text.isSuffixOf` compacted)
+        Text.count "[tool_call.elapsed_time:" compacted @?= 1
+        assertBool "whole result fits the view limit" (Text.length compacted <= limit)
+        assertBool "compacts exactly above the whole-message boundary" $
+          ("[tool result omitted;" `Text.isPrefixOf` compacted) == (size + Text.length suffix > limit)
+        again @?= compacted
+
 testAgentHardLimitsImmediateToolResults :: IO ()
 testAgentHardLimitsImmediateToolResults = do
   captured <- IORef.newIORef ([] :: [[LLM.ChatMessage]])
@@ -4143,7 +4255,8 @@ testAgentAuditRecordsStructuredToolFailureCategory = do
     ]
   toolUses <- runAgentWith answers (ChatMock Nothing Nothing Nothing) do
     agentRun <- startTestRuntime 4 agentContext AgentTools.defaultTools
-    let program = Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+    timings <- ToolTiming.newToolTimings
+    let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
     _ <- S.mapM_ (\_ -> pure ()) (Agent.agentStream program (startWithUser "run command"))
     AgentAudit.queryRecentToolUses 10
   case toolUses of
@@ -5212,7 +5325,9 @@ testThreadStorageOmitsLargeToolResults =
             AgentAudit.runAgentAudit $
               Chat.runChatWith NoopChatDriver do
                 agentRun <- startTestRuntime 4 agentContext [largeResultTool result]
-                outputs S.:> agentResult <- S.toList (Agent.agentStream (Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun) (startWithUser "fetch"))
+                timings <- ToolTiming.newToolTimings
+                let program = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
+                outputs S.:> agentResult <- S.toList (Agent.agentStream program (startWithUser "fetch"))
                 pure (agentOutputText outputs, agentResult.transcript)
         rememberThreadTranscript store (Just (messageKey 1)) transcript
         loaded <- lookupThreadTranscript store (messageKey 1)
@@ -5634,6 +5749,18 @@ chatLogMessage messageId senderId chatId text =
     , text = text
     }
 
+toolOutputBody :: Text -> Text
+toolOutputBody = fst . Text.breakOn "\n[tool_call.elapsed_time: "
+
+assertTimedToolOutputs :: Transcript -> [Text] -> IO ()
+assertTimedToolOutputs transcript expected = do
+  let outputs = toolOutputs transcript
+      parts = map (Text.breakOn "\n[tool_call.elapsed_time: ") outputs
+  map fst parts @?= expected
+  for_ parts \(_, annotation) -> do
+    Text.count "[tool_call.elapsed_time:" annotation @?= 1
+    assertBool "timing suffix has units" ("s]" `Text.isSuffixOf` annotation)
+
 toolOutputs :: Transcript -> [Text]
 toolOutputs (Transcript messages) =
   [ text
@@ -5681,7 +5808,7 @@ decodeSingleChatLogToolOutput :: Transcript -> IO [Aeson.Value]
 decodeSingleChatLogToolOutput transcript =
   case toolOutputs transcript of
     [output] ->
-      case Aeson.eitherDecodeStrict' (TextEncoding.encodeUtf8 output) of
+      case Aeson.eitherDecodeStrict' (TextEncoding.encodeUtf8 (toolOutputBody output)) of
         Left err ->
           assertFailure err >> pure []
         Right entries ->
@@ -5727,7 +5854,7 @@ chatMessageTextsByRole role messages =
 
 decodedToolResults :: [LLM.ChatMessage] -> [Aeson.Value]
 decodedToolResults messages =
-  mapMaybe (Aeson.decodeStrict' . TextEncoding.encodeUtf8) (chatMessageTextsByRole "tool" messages)
+  mapMaybe (Aeson.decodeStrict' . TextEncoding.encodeUtf8 . toolOutputBody) (chatMessageTextsByRole "tool" messages)
 
 resumedContinuationValues :: [LLM.ChatMessage] -> [Aeson.Value]
 resumedContinuationValues =
@@ -6169,8 +6296,8 @@ mockTypstRender rendered _format source action = do
   liftIO $ IORef.modifyIORef' rendered (<> [source])
   action "/tmp/cosmobot-agent-spec-typst.png"
 
-runTestLog :: IOE :> es => Eff (KatipE : es) a -> Eff es a
-runTestLog action = startKatipE "agent-spec" "test" action
+runTestLog :: IOE :> es => Eff (KatipE : Clock.Clock : es) a -> Eff es a
+runTestLog action = Clock.runClock $ startKatipE "agent-spec" "test" action
 
 runTestACP :: Eff (ACP.ACP : es) a -> Eff es a
 runTestACP =
@@ -6302,8 +6429,9 @@ runTestAgent
   -> Eff AgentStack (Text, Transcript)
 runTestAgent maxTurns context tools transcript = do
   runtime <- startTestRuntime maxTurns context tools
-  outputs S.:> result <-
-    S.toList (Agent.agentStream (Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 runtime) transcript)
+  timings <- ToolTiming.newToolTimings
+  let configured = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 runtime
+  outputs S.:> result <- S.toList (Agent.agentStream configured transcript)
   pure (agentOutputText outputs, result.transcript)
 
 runTestAgentStreaming
@@ -6314,7 +6442,9 @@ runTestAgentStreaming
   -> Stream (Of Agent.Output) (Eff AgentStack) Transcript
 runTestAgentStreaming maxTurns context tools transcript = do
   runtime <- lift (startTestRuntime maxTurns context tools)
-  result <- Agent.agentStream (Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 runtime) transcript
+  timings <- lift ToolTiming.newToolTimings
+  let configured = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 runtime
+  result <- Agent.agentStream configured transcript
   pure result.transcript
 
 runAgentWithToolMessageCapture
@@ -6327,6 +6457,8 @@ runAgentWithToolMessageCapture
   -> Eff AgentStack (Text, Transcript)
 runAgentWithToolMessageCapture maxTurns context tools transcript recorded remembered = do
   agentRun <- startTestRuntime maxTurns context tools
+  timings <- ToolTiming.newToolTimings
+  let configured = Agent.defaultRuntime timings AgentAudit.agentAuditObserver 1000000 agentRun
   let sink = Agent.ToolEmittedMessageSink \messageId ->
         liftIO $ IORef.modifyIORef' remembered (<> [messageId])
       program =
@@ -6334,7 +6466,7 @@ runAgentWithToolMessageCapture maxTurns context tools transcript recorded rememb
             liftIO $ IORef.modifyIORef' recorded (<> [body])
         )
           . Agent.withLinkingToolEmittedMessagesToThread sink
-          $ Agent.defaultRuntime AgentAudit.agentAuditObserver 1000000 agentRun
+          $ configured
   outputs S.:> result <- S.toList (Agent.agentStream program transcript)
   pure (agentOutputText outputs, result.transcript)
 

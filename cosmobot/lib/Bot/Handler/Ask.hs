@@ -35,6 +35,7 @@ import Bot.Core.Route
 import Bot.Handler.Ask.AgentRun (askSystemPrompt, runAskAgentThread)
 import Bot.Handler.Ask.Config
 import Bot.Core.Message
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import Bot.Storage.Thread
 import qualified Data.Foldable as Foldable
@@ -67,6 +68,7 @@ type HandlerEffects es =
   , FileSystem :> es
   , Fail :> es
   , Timeout :> es
+  , Clock.Clock :> es
   , IOE :> es
   )
 

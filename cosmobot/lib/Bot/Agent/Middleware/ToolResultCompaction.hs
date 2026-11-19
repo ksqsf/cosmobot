@@ -8,6 +8,8 @@ module Bot.Agent.Middleware.ToolResultCompaction
   ( maxToolResultPreviewChars
   , maxImmediateToolResultChars
   , compactLargeToolResultText
+  , compactToolResultText
+  , withToolElapsedTime
   , compactLargeToolResultsInTranscript
   , compactLargeToolResultsInMessages
   , withToolResultCompaction
@@ -102,6 +104,12 @@ compactToolResultsInTranscript maxChars (Transcript messages) =
 
 compactToolResultText :: Media.Media :> es => Int -> Text -> Eff es Text
 compactToolResultText maxChars text
+  | Just (body, annotation) <- splitElapsedTime text =
+      (<> annotation) <$> compactToolResultBody (maxChars - Text.length annotation) body
+  | otherwise = compactToolResultBody maxChars text
+
+compactToolResultBody :: Media.Media :> es => Int -> Text -> Eff es Text
+compactToolResultBody maxChars text
   | Text.length text <= maxChars || isOmittedToolResult text =
       pure text
   | otherwise = do
@@ -113,7 +121,29 @@ compactToolResultText maxChars text
         , sourceName = Just (sourceNameForMime mime)
         }
       traverse_ (Media.recordMediaSourceKind Media.ToolResultSource) mediaRef
-      pure (maybe (omittedWithoutMedia mime bytes text) (\ref -> omittedWithMedia ref mime bytes text) mediaRef)
+      pure (maybe (omittedWithoutMedia maxChars mime bytes text) (\ref -> omittedWithMedia maxChars ref mime bytes text) mediaRef)
+
+withToolElapsedTime :: Word64 -> Text -> Text
+withToolElapsedTime nanoseconds body =
+  body <> "\n[tool_call.elapsed_time: " <> show seconds <> "." <> Text.justifyRight 3 '0' (show milliseconds) <> "s]"
+  where
+    (seconds, milliseconds) = (nanoseconds `div` 1_000_000) `divMod` 1000
+
+-- Keep completion metadata outside the body replaced by compaction.
+splitElapsedTime :: Text -> Maybe (Text, Text)
+splitElapsedTime text = do
+  let marker = "\n[tool_call.elapsed_time: "
+      (prefix, suffix) = Text.breakOnEnd marker text
+  guard (not (Text.null prefix))
+  duration <- Text.stripSuffix "s]" suffix
+  case Text.splitOn "." duration of
+    [seconds, milliseconds]
+      | not (Text.null seconds)
+      , Text.length seconds <= 11
+      , Text.length milliseconds == 3
+      , Text.all (\c -> c >= '0' && c <= '9') (seconds <> milliseconds) ->
+          Just (Text.dropEnd (Text.length marker) prefix, marker <> suffix)
+    _ -> Nothing
 
 compactLargeToolResultMessage :: Media.Media :> es => LLM.ChatMessage -> Eff es LLM.ChatMessage
 compactLargeToolResultMessage =
@@ -132,21 +162,27 @@ compactToolResultMessage maxChars message@LLM.ChatMessage{role = "tool", content
 compactToolResultMessage _ message =
   pure message
 
-omittedWithMedia :: Text -> Text -> StrictByteString.ByteString -> Text -> Text
-omittedWithMedia mediaRef mime bytes text =
-  [i|[tool result omitted; media_id=#{displayMediaId mediaRef}, mime=#{mime}, size=#{StrictByteString.length bytes}, preview=#{previewJson text}]|]
+omittedWithMedia :: Int -> Text -> Text -> StrictByteString.ByteString -> Text -> Text
+omittedWithMedia maxChars mediaRef mime bytes text =
+  let prefix = [i|[tool result omitted; media_id=#{displayMediaId mediaRef}, mime=#{mime}, size=#{StrictByteString.length bytes}, preview=|]
+  in prefix <> previewJson (maxChars - Text.length prefix - 1) text <> "]"
 
-omittedWithoutMedia :: Text -> StrictByteString.ByteString -> Text -> Text
-omittedWithoutMedia mime bytes text =
-  [i|[tool result omitted; media_id=unavailable, mime=#{mime}, size=#{StrictByteString.length bytes}, preview=#{previewJson text}]|]
+omittedWithoutMedia :: Int -> Text -> StrictByteString.ByteString -> Text -> Text
+omittedWithoutMedia maxChars mime bytes text =
+  omittedWithMedia maxChars "unavailable" mime bytes text
 
 displayMediaId :: Text -> Text
 displayMediaId ref =
   fromMaybe ref (Text.stripPrefix "media:" ref)
 
-previewJson :: Text -> Text
-previewJson =
-  TextEncoding.decodeUtf8 . LazyByteString.toStrict . Aeson.encode . Text.take maxToolResultPreviewChars
+previewJson :: Int -> Text -> Text
+previewJson budget = fit . Text.take maxToolResultPreviewChars
+  where
+    fit text =
+      let encoded = TextEncoding.decodeUtf8 . LazyByteString.toStrict $ Aeson.encode text
+      in if Text.length encoded <= budget || Text.null text
+        then encoded
+        else fit (Text.take (Text.length text `div` 2) text)
 
 sourceNameForMime :: Text -> Text
 sourceNameForMime mime =

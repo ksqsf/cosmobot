@@ -50,6 +50,7 @@ import qualified Bot.Effect.Scheduler as Scheduler
 import qualified Bot.Effect.Skills as Skills
 import qualified Bot.Effect.Typst as Typst
 import qualified Bot.Effect.Storage as Storage
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import Effectful.Timeout
 import Effectful.Process
@@ -81,6 +82,7 @@ defaultTools
   => KatipE :> es
   => Process :> es
   => FileSystem :> es
+  => Clock.Clock :> es
   => IOE :> es
   => EffectfulResource.Resource :> es
   => [BotTool (Eff es)]
@@ -112,6 +114,7 @@ defaultToolsWith
   => KatipE :> es
   => Process :> es
   => FileSystem :> es
+  => Clock.Clock :> es
   => IOE :> es
   => EffectfulResource.Resource :> es
   => [BotTool (Eff es)]

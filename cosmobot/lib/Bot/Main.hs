@@ -9,6 +9,8 @@ where
 
 import Bot.Chat.Transcript (startWithUserInput)
 import Bot.Log (journalScribe)
+import qualified Bot.Effect.Clock as Clock
+import qualified Bot.System.Clock as Clock
 import Bot.Prelude
 import qualified Bot.Agent as Agent
 import qualified Bot.Agent.Middleware.Python as PythonMiddleware
@@ -107,21 +109,18 @@ mainWithConfig configPath =
     True -> mainWithConfig configPath
 
 runOnce :: FilePath -> IO Bool
-runOnce configPath = runEff . runPrim . runFailIO $ do
-  configDocument <- loadConfigDocument configPath
+runOnce configPath = runEff do
+  configDocument <- runFailIO (loadConfigDocument configPath)
   let cfg = configDocumentRuntime configDocument
-  restartRequested <- newIORef False
-  threads <- newThreadStore
-  rpcState <- runConcurrent RPC.newRpcState
-  acpState <- runConcurrent ACP.newAcpState
-  let runRuntime =
-        runConcurrent
+      runRuntime =
+        runPrim
+          . runFailIO
+          . runConcurrent
           . runTimeout
           . runFileSystem
           . TypedProcess.runTypedProcess
           . runProcess
-          . runConcurrent
-      runInfrastructure =
+      runInfra =
         runBotLog cfg.logLevel
           . StorageSQLite.runStorageSQLitePath cfg.sqlitePath
           . HTTP.runHTTP
@@ -129,12 +128,13 @@ runOnce configPath = runEff . runPrim . runFailIO $ do
           . TypstCLI.runTypst
           . EffectfulResource.runResource
           . LLMInterpreter.runLLM cfg.llm
-      runApplication pythonArguments =
+      runApplication restartRequested threads rpcState acpState pythonArguments =
         ConcurrencyManager.runConcurrencyManager
           . Resource.runResourceManagerWith
               [ Resource.resourceLoader @Sandbox.Sandbox
               , Resource.resourceLoader @Workspace.Workspace
               ]
+          . Clock.runClock
           . Agent.runAgent
           . maybe id pythonMiddleware pythonArguments
           . AgentAudit.runAgentAuditWithObserver (RPC.broadcastAuditRecord rpcState . Aeson.toJSON)
@@ -149,23 +149,28 @@ runOnce configPath = runEff . runPrim . runFailIO $ do
       pythonMiddleware arguments =
         PythonMiddleware.withPythonMiddleware \runTools message resourceOwner request ->
           Python.runPython resourceOwner ResourceEffect.Init{message, arguments} runTools request
-  runRuntime . runInfrastructure $ do
-    configuration <- RPCConfiguration.newConfiguration configPath configDocument
-    pythonArguments <- preparePython cfg.tool.python
-    runApplication pythonArguments do
-      $(logInfo) "Cosmobot stand by!"
-      initializedRoutes <- routes cfg threads
-      let allStreams =
-            [ Chat.incomingMessages
-            , Scheduler.scheduledMessages
-            ]
-          messageConsumer =
-            consumeWithLogContext
-              (zipWith withRouteDebugLogging [1 :: Int ..] initializedRoutes)
-              (ChatLog.recordIncomingMessages (StreamUtil.mergeStreams allStreams))
+  runRuntime do
+    restartRequested <- newIORef False
+    threads <- newThreadStore
+    rpcState <- RPC.newRpcState
+    acpState <- ACP.newAcpState
+    runInfra $ do
+      configuration <- RPCConfiguration.newConfiguration configPath configDocument
+      pythonArguments <- preparePython cfg.tool.python
+      runApplication restartRequested threads rpcState acpState pythonArguments do
+        $(logInfo) "Cosmobot stand by!"
+        initializedRoutes <- routes cfg threads
+        let allStreams =
+              [ Chat.incomingMessages
+              , Scheduler.scheduledMessages
+              ]
+            messageConsumer =
+              consumeWithLogContext
+                (zipWith withRouteDebugLogging [1 :: Int ..] initializedRoutes)
+                (ChatLog.recordIncomingMessages (StreamUtil.mergeStreams allStreams))
 
-      runConfiguredServers cfg configuration threads rpcState acpState messageConsumer
-  readIORef restartRequested
+        runConfiguredServers cfg configuration threads rpcState acpState messageConsumer
+    readIORef restartRequested
 
 preparePython
   :: (Concurrent :> es, FileSystem :> es, TypedProcess.TypedProcess :> es, Timeout :> es, Fail :> es, IOE :> es)
@@ -178,7 +183,7 @@ preparePython config
       Python.preparePythonArgs workerPath config >>= either (fail . toString) (pure . Just)
 
 routes
-  :: ( ACPEffect.ACP :> es, AgentEffect.Agent :> es, Chat.Chat :> es, AgentAudit.AgentAudit :> es, ChatLog.ChatLog :> es, Concurrency.Concurrency :> es, HTTP.HTTP :> es, LLM.LLM :> es, LifecycleEffect.Lifecycle :> es, MediaEffect.Media :> es, TelegramEffect.Telegram :> es, MatrixEffect.Matrix :> es, Memory.Memory :> es, PluginEffect.Plugin :> es, ResourceEffect.Resource :> es, Skills.Skills :> es, Scheduler.Scheduler :> es, Storage.Storage :> es, Typst.Typst :> es, KatipE :> es, Prim :> es, Concurrent :> es, Fail :> es, Timeout :> es, FileSystem :> es, Process :> es, IOE :> es, EffectfulResource.Resource :> es)
+  :: ( ACPEffect.ACP :> es, AgentEffect.Agent :> es, Chat.Chat :> es, AgentAudit.AgentAudit :> es, ChatLog.ChatLog :> es, Concurrency.Concurrency :> es, HTTP.HTTP :> es, LLM.LLM :> es, LifecycleEffect.Lifecycle :> es, MediaEffect.Media :> es, TelegramEffect.Telegram :> es, MatrixEffect.Matrix :> es, Memory.Memory :> es, PluginEffect.Plugin :> es, ResourceEffect.Resource :> es, Skills.Skills :> es, Scheduler.Scheduler :> es, Storage.Storage :> es, Typst.Typst :> es, KatipE :> es, Prim :> es, Concurrent :> es, Fail :> es, Timeout :> es, FileSystem :> es, Process :> es, Clock.Clock :> es, IOE :> es, EffectfulResource.Resource :> es)
   => BotConfig
   -> ThreadStore
   -> Eff es [RouteHandler (Eff es)]
@@ -229,6 +234,7 @@ pluginHostCallbacks
      , Timeout :> es
      , Process :> es
      , FileSystem :> es
+     , Clock.Clock :> es
      , IOE :> es
      )
   => BotConfig
@@ -268,6 +274,7 @@ runPluginAgent
      , Timeout :> es
      , Process :> es
      , FileSystem :> es
+     , Clock.Clock :> es
      , IOE :> es
      )
   => BotConfig

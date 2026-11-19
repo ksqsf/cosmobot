@@ -20,6 +20,7 @@ import qualified Bot.Effect.LLM as LLM
 import qualified Bot.Effect.Media as Media
 import qualified Bot.Effect.Resource as Resource
 import qualified Bot.Effect.Storage as Storage
+import qualified Bot.Effect.Clock as Clock
 import Bot.Prelude
 import qualified Bot.Resource.SubAgent as SubAgent
 import qualified Data.Aeson as Aeson
@@ -40,6 +41,7 @@ subagentTool
      , KatipE :> es
      , Prim :> es
      , Concurrent :> es
+     , Clock.Clock :> es
      , IOE :> es
      )
   => [BotTool (Eff es)]

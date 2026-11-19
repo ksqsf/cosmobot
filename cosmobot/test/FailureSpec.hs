@@ -31,6 +31,9 @@ import qualified Bot.Effect.Media as Media
 import qualified Bot.LLM.Retry as Retry
 import qualified Bot.LLM.OpenAI as LLMTransport
 import qualified Bot.LLM.Test as LLMTest
+import qualified Bot.Effect.Clock as Clock
+import qualified Bot.System.Clock as Clock
+import qualified Bot.Agent.Middleware.ToolTiming as ToolTiming
 import Bot.Prelude
 import qualified Bot.Util.HList as HList
 import qualified Bot.Util.Stream as StreamUtil
@@ -60,6 +63,7 @@ type TestEffects =
    , Timeout
    , KatipE
    , Concurrent
+   , Clock.Clock
    , IOE
    ]
 
@@ -68,6 +72,7 @@ type BaseEffects =
    , Timeout
    , KatipE
    , Concurrent
+   , Clock.Clock
    , IOE
    ]
 
@@ -294,7 +299,7 @@ testSecondTurnRetry = do
       failedAttempt @?= retryAttempt
     other ->
       assertFailure [i|expected one tool turn and two identical final-turn attempts, got #{length other}|]
-  toolResults result.transcript @?= [("once-1", "ran once")]
+  map (second toolOutputBody) (toolResults result.transcript) @?= [("once-1", "ran once")]
   assertToolProtocolComplete result.transcript
 
 testModelFailureAfterOutput :: Assertion
@@ -489,7 +494,7 @@ testMixedConcurrentTools = do
   case toolResults result.transcript of
     [("failed-1", failure), ("ok-1", success)] -> do
       assertBool "failed call should become a tool result" ("Tool fails failed" `Text.isInfixOf` failure)
-      success @?= "sibling survived"
+      toolOutputBody success @?= "sibling survived"
     other ->
       assertFailure [i|expected both concurrent outcomes, got #{show other :: String}|]
   assertToolProtocolComplete result.transcript
@@ -545,7 +550,7 @@ testOutOfOrderTools = do
     order <- liftIO (IORef.readIORef completionOrder)
     pure (order, agentResult)
   physicalOrder @?= ["fast", "slow"]
-  toolResults result.transcript
+  map (second toolOutputBody) (toolResults result.transcript)
     @?= [("slow-1", "slow-result"), ("fast-1", "fast-result")]
 
 testCancellationCleanup :: Assertion
@@ -1354,7 +1359,7 @@ testCompactionMediaUnavailable = do
   IORef.readIORef stores >>= (@?= 1)
   IORef.readIORef captured >>= \case
     [_firstRequest, secondRequest] ->
-      List.lookup "large-unavailable" (toolMessagePairs secondRequest) @?= Just largeResult
+      fmap toolOutputBody (List.lookup "large-unavailable" (toolMessagePairs secondRequest)) @?= Just largeResult
     other ->
       assertFailure [i|expected two model requests, got #{length other}|]
   case List.lookup "large-unavailable" (toolResults result.transcript) of
@@ -1415,7 +1420,7 @@ testLargeImageResultCompaction = do
           <&> \(outputs S.:> final) -> (outputs, final)
   IORef.readIORef captured >>= \case
     [_firstRequest, secondRequest] -> do
-      List.lookup "image-large-1" (toolMessagePairs secondRequest) @?= Just largeResult
+      fmap toolOutputBody (List.lookup "image-large-1" (toolMessagePairs secondRequest)) @?= Just largeResult
       imageUrlsFromMessages secondRequest @?= [imageUrl]
     other ->
       assertFailure [i|expected two model requests, got #{length other}|]
@@ -1778,7 +1783,8 @@ testRuntimeFor
   -> Eff TestEffects (BotRuntime context (Eff TestEffects))
 testRuntimeFor tools = do
   runningTools <- traverse (ToolRegistry.startToolRun testContext) tools
-  pure $
+  timings <- ToolTiming.newToolTimings
+  pure . ToolTiming.withToolTiming Clock.monotonicNanoseconds timings $
     AgentTools.withToolFailureRecovery
       AgentCore.Runtime
         { runId = "failure-spec"
@@ -1815,6 +1821,7 @@ runFailureModelWithMedia
   -> IO a
 runFailureModelWithMedia runMedia model =
   runEff
+    . Clock.runClock
     . runConcurrent
     . startKatipE "failure-spec" "test"
     . runTimeout
@@ -1874,6 +1881,9 @@ assistantTexts (Transcript messages) =
   , message.role == "assistant"
   , Just (LLM.TextContent text) <- [message.content]
   ]
+
+toolOutputBody :: Text -> Text
+toolOutputBody = fst . Text.breakOn "\n[tool_call.elapsed_time: "
 
 toolResults :: Transcript -> [(Text, Text)]
 toolResults (Transcript messages) =

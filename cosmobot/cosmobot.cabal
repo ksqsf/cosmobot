@@ -192,18 +192,19 @@ library
         Bot.Agent
         Bot.Agent.Config
         Bot.Agent.Middleware.ContextCompaction
-        Bot.Agent.Middleware.RecursiveTranscript
         Bot.Agent.Middleware.Continuation
         Bot.Agent.Middleware.Observation
         Bot.Agent.Middleware.Observation.Types
         Bot.Agent.Middleware.Python
+        Bot.Agent.Middleware.RecursiveTranscript
         Bot.Agent.Middleware.Steering
         Bot.Agent.Middleware.ToolEmittedMessage
         Bot.Agent.Middleware.ToolReplyNormalization
         Bot.Agent.Middleware.ToolResultCompaction
-        Bot.Agent.Middleware.Typing
-        Bot.Agent.Middleware.TranscriptSnapshot
+        Bot.Agent.Middleware.ToolTiming
         Bot.Agent.Middleware.Tools
+        Bot.Agent.Middleware.TranscriptSnapshot
+        Bot.Agent.Middleware.Typing
         Bot.Agent.Tools
         Bot.Agent.Tools.Audio
         Bot.Agent.Tools.Chat
@@ -272,23 +273,24 @@ library
         Bot.Core.ReplyBody
         Bot.Core.Route
         Bot.Core.Session
+        Bot.Effect.ACP
         Bot.Effect.Agent
         Bot.Effect.AgentAudit
-        Bot.Effect.ACP
         Bot.Effect.Chat
         Bot.Effect.ChatDriver
         Bot.Effect.ChatLog
+        Bot.Effect.Clock
         Bot.Effect.Concurrency
         Bot.Effect.Lifecycle
-        Bot.Effect.Media
-        Bot.Effect.Telegram
         Bot.Effect.Matrix
+        Bot.Effect.Media
         Bot.Effect.Memory
         Bot.Effect.Plugin
         Bot.Effect.Resource
         Bot.Effect.Scheduler
         Bot.Effect.Skills
         Bot.Effect.Storage
+        Bot.Effect.Telegram
         Bot.Effect.Typst
         Bot.Handler.Admin
         Bot.Handler.Admin.Config
@@ -370,6 +372,7 @@ library
         Bot.Storage.Session
         Bot.Storage.Scheduler
         Bot.Storage.SQLite
+        Bot.System.Clock
         Bot.System.Typst.CLI
         Bot.System.Typst.Test
         Bot.System.Typst.Types
