@@ -74,6 +74,7 @@ data MessageOutState = MessageOutState
   , firstMessageId :: !(Maybe MessageId)
   , lastChunkMessageId :: !(Maybe MessageId)
   , lastEditOffset :: !Int
+  , pendingCompletions :: ![MessageId]
   , lastEditedBody :: !Text
   }
 
@@ -85,6 +86,7 @@ emptyMessageOutState =
     , firstMessageId = Nothing
     , lastChunkMessageId = Nothing
     , lastEditOffset = 0
+    , pendingCompletions = []
     , lastEditedBody = ""
     }
 
@@ -143,8 +145,8 @@ streamOneReply message policy = case policy of
   where
     editable editChunkChars =
       streamReply
-        (pushEditableReplyChunk message editChunkChars (messageOutPolicySplit policy))
-        (finishEditableReply message (messageOutPolicySplit policy))
+        (\state _ body -> updateEditableReply message editChunkChars (messageOutPolicySplit policy) False state body)
+        (\state -> updateEditableReply message editChunkChars (messageOutPolicySplit policy) True state (answerText state))
         emptyMessageOutState
         False
 
@@ -177,74 +179,48 @@ streamReply push finish state hasChunks input = do
       S.yield (messageOutResult updated sent)
       streamReply push finish updated True rest
 
-pushEditableReplyChunk
+updateEditableReply
   :: ChatDriver.ChatDriver :> es
   => IncomingMessage
   -> Int
   -> (Text -> (Text, Text))
-  -> MessageOutState
-  -> Text
-  -> Text
-  -> Eff es (MessageOutState, [Either Text MessageId])
-pushEditableReplyChunk message editChunkChars splitMessage state _ body = do
-  (stateWithMessage, sent) <- ensureEditableReply message state (editableBody splitMessage body)
-  case stateWithMessage.firstMessageId of
-    Just messageId
-      | Text.length body - stateWithMessage.lastEditOffset >= editChunkChars -> do
-          edited <- editReplyIfChanged message stateWithMessage messageId (editableBody splitMessage body)
-          pure (edited{lastEditOffset = Text.length body}, sent)
-    _ ->
-      pure (stateWithMessage, sent)
-
-finishEditableReply
-  :: ChatDriver.ChatDriver :> es
-  => IncomingMessage
-  -> (Text -> (Text, Text))
-  -> MessageOutState
-  -> Eff es (MessageOutState, [Either Text MessageId])
-finishEditableReply message splitMessage state = do
-  let finalBody = nonEmptyMessageBody (answerText state)
-      (editableText, overflow) = splitMessage finalBody
-  (stateWithMessage, sentFirst) <- ensureEditableReply message state editableText
-  stateAfterEdit <- case stateWithMessage.firstMessageId of
-    Nothing ->
-      pure stateWithMessage
-    Just messageId ->
-      editReplyIfChanged message stateWithMessage messageId editableText
-        >>= completeEditableReply message messageId
-  if Text.null overflow
-    then pure (stateAfterEdit, sentFirst)
-    else do
-      let target = maybe (chunkTarget message stateAfterEdit) (editableTailTarget message stateAfterEdit) stateWithMessage.firstMessageId
-      (finished, sentTail) <- sendTextChunks splitMessage target stateAfterEdit overflow
-      pure (finished, sentFirst <> sentTail)
-
-ensureEditableReply
-  :: ChatDriver.ChatDriver :> es
-  => IncomingMessage
+  -> Bool
   -> MessageOutState
   -> Text
   -> Eff es (MessageOutState, [Either Text MessageId])
-ensureEditableReply message state body =
-  case state.firstMessageId of
-    Just{} ->
-      pure (state, [])
-    Nothing -> do
-      sent <- ChatDriver.sendStreamingReplyMessage message (initialEditableBody body)
-      pure (recordInitialEdit state (initialEditableBody body) sent, [sent])
+updateEditableReply message editChunkChars splitMessage finishing initial body = do
+  (updated, sent) <- go initial (Text.drop initial.sentOffset body)
+  -- ACP treats the first completion as the end of the prompt.
+  when finishing $
+    for_ (reverse updated.pendingCompletions) (ChatDriver.completeMessageEdit message)
+  pure (updated, sent)
+  where
+    go state pending = do
+      let (part, rest) = splitMessage pending
+      case state.lastChunkMessageId of
+        Just messageId | not (Text.null state.lastEditedBody) -> do
+          edited <- if finishing || not (Text.null rest) || Text.length part - state.lastEditOffset >= editChunkChars
+            then do
+              updated <- editReplyIfChanged message state messageId part
+              pure updated{lastEditOffset = Text.length part}
+            else pure state
+          advance edited messageId part rest
+        _ -> do
+          sent <- ChatDriver.sendStreamingReplyMessage (chunkTarget message state) part
+          case sent of
+            Left _ -> pure (state, [sent])
+            Right messageId -> do
+              let opened = (recordSentMessage state sent){lastEditedBody = part, lastEditOffset = Text.length part}
+              (updated, later) <- advance opened messageId part rest
+              pure (updated, sent : later)
 
-recordInitialEdit :: MessageOutState -> Text -> Either Text MessageId -> MessageOutState
-recordInitialEdit state body sent =
-  case sent of
-    Left{} ->
-      state
-    Right messageId ->
-      state
-        { firstMessageId = Just messageId
-        , lastChunkMessageId = Just messageId
-        , lastEditOffset = Text.length body
-        , lastEditedBody = body
-        }
+    advance state messageId part rest
+      | Text.null rest && not finishing = pure (state, [])
+      | otherwise = do
+          let closed = state{pendingCompletions = messageId : state.pendingCompletions}
+          if Text.null rest
+            then pure (closed, [])
+            else go closed{sentOffset = state.sentOffset + Text.length part, lastEditedBody = "", lastEditOffset = 0} rest
 
 editReplyIfChanged
   :: ChatDriver.ChatDriver :> es
@@ -259,25 +235,6 @@ editReplyIfChanged message state messageId body
   | otherwise = do
       edited <- ChatDriver.editMessage message messageId body
       pure if edited then state{lastEditedBody = body} else state
-
-completeEditableReply
-  :: ChatDriver.ChatDriver :> es
-  => IncomingMessage
-  -> MessageId
-  -> MessageOutState
-  -> Eff es MessageOutState
-completeEditableReply message messageId state = do
-  _ <- ChatDriver.completeMessageEdit message messageId
-  pure state
-
-editableBody :: (Text -> (Text, Text)) -> Text -> Text
-editableBody splitMessage =
-  fst . splitMessage . initialEditableBody
-
-initialEditableBody :: Text -> Text
-initialEditableBody body
-  | Text.null body = "..."
-  | otherwise = body
 
 pushChunkedReplyChunk
   :: ChatDriver.ChatDriver :> es
@@ -382,10 +339,6 @@ builderText =
 chunkTarget :: IncomingMessage -> MessageOutState -> IncomingMessage
 chunkTarget message state =
   maybe message (\messageId -> message{messageId = Just messageId}) state.lastChunkMessageId
-
-editableTailTarget :: IncomingMessage -> MessageOutState -> MessageId -> IncomingMessage
-editableTailTarget message state messageId =
-  message{messageId = Just (fromMaybe messageId state.lastChunkMessageId)}
 
 nonEmptyMessageBody :: Text -> Text
 nonEmptyMessageBody body

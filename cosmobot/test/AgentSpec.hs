@@ -113,6 +113,7 @@ import qualified Data.ByteString as StrictByteString
 import qualified Data.ByteString.Lazy as LazyByteString
 import qualified Data.Foldable as Foldable
 import qualified Data.IORef as IORef
+import qualified Data.List as List
 import qualified Data.Sequence as Seq
 import qualified Streaming.ByteString as Q
 import qualified Data.Text as Text
@@ -4818,9 +4819,9 @@ testEditableChatStreamingSplitsLongReplies = do
   let responseId = lastReply.responseId
   responseId @?= Just "1"
   result @?= "abcdefghijkl"
-  IORef.readIORef replies >>= (@?= [(Just "300", "ab"), (Just "1", "efgh"), (Just "2", "ijkl")])
-  IORef.readIORef edits >>= (@?= [("1", "abcd")])
-  IORef.readIORef updates >>= (@?= [(Just "1", ["1"], "ab"), (Just "1", [], "abcd"), (Just "1", [], "abcdef"), (Just "1", [], "abcdefgh"), (Just "1", [], "abcdefghij"), (Just "1", [], "abcdefghijkl"), (Just "1", ["2", "3"], "abcdefghijkl")])
+  IORef.readIORef replies >>= (@?= [(Just "300", "ab"), (Just "1", "ef"), (Just "2", "ij")])
+  IORef.readIORef edits >>= (@?= [("1", "abcd"), ("2", "efgh"), ("3", "ijkl")])
+  IORef.readIORef updates >>= (@?= [(Just "1", ["1"], "ab"), (Just "1", [], "abcd"), (Just "1", ["2"], "abcdef"), (Just "1", [], "abcdefgh"), (Just "1", ["3"], "abcdefghij"), (Just "1", [], "abcdefghijkl"), (Just "1", [], "abcdefghijkl")])
 
 testUtf8ChatLimits :: IO ()
 testUtf8ChatLimits =
@@ -4857,13 +4858,10 @@ testUtf8ChatLimits =
             S.effects (Chat.streamReplyTo testMessage (S.each chunks))
         result.answer @?= body
         sent <- map snd <$> IORef.readIORef replies
-        edited <- map snd <$> IORef.readIORef edits
-        forM_ (sent <> edited) $ \chunk ->
+        edited <- IORef.readIORef edits
+        forM_ (sent <> map snd edited) $ \chunk ->
           assertBool "stream send/edit fits UTF-8 limit" (StrictByteString.length (TextEncoding.encodeUtf8 chunk) <= 30000)
-        case (sent, reverse edited) of
-          (_ : rest, finalEdit : _) -> checkBodies (finalEdit : rest)
-          (_, []) -> checkBodies sent
-          _ -> assertFailure "expected a streamed reply"
+        checkBodies [fromMaybe initial (List.lookup (integerMessageId n) (reverse edited)) | (n, initial) <- zip [1..] sent]
 
 testChunkedActiveThreadAliasesEverySentReply :: IO ()
 testChunkedActiveThreadAliasesEverySentReply = runEff $ runConcurrent $ runPrim $ runTestLog $ StorageSQLite.runStorageSQLitePath ":memory:" $ Media.runMediaPassthrough do
