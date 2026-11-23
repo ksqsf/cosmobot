@@ -129,7 +129,7 @@ main =
       , testCase "Telegram transport does not replay failed sends" testTelegramTransportNoRetries
       , testCase "Telegram errors retain metadata and redact credentials" testTelegramErrorMetadata
       , testCase "Matrix message converts to incoming message" testMatrixMessageConvertsToIncomingMessage
-      , testCase "Matrix sticker records its description" testMatrixStickerRecordsDescription
+      , testCase "Matrix sticker includes its description and image" testMatrixStickerRecordsDescription
       , testCase "Matrix sync finds room invitations" testMatrixSyncFindsRoomInvitations
       , testCase "Matrix redaction converts to a deleted incoming message" testMatrixRedactionConvertsToDeletedMessage
       , testCase "Matrix direct room converts to private message" testMatrixDirectRoomConvertsToPrivateMessage
@@ -976,15 +976,24 @@ testMatrixMessageConvertsToIncomingMessage = do
 
 testMatrixStickerRecordsDescription :: IO ()
 testMatrixStickerRecordsDescription = do
-  let sticker = matrixRoomEvent
-        { Matrix.event = matrixRoomEvent.event
-            { Matrix.type_ = "m.sticker"
-            , Matrix.content = matrixRoomEvent.event.content{Matrix.body = Just "👍"}
-            }
-        }
-      incoming = Matrix.eventToIncomingMessage sticker
-  ((.text) <$> incoming) @?= Just "[sticker: 👍]"
-  ((.imageUrls) <$> incoming) @?= Just []
+  let url = "mxc://example.org/sticker" :: Text
+      check eventType media expected = do
+        let raw = Aeson.object
+              [ "type" Aeson..= (eventType :: Text)
+              , "sender" Aeson..= ("@alice:example.org" :: Text)
+              , "content" Aeson..= Aeson.object (["body" Aeson..= ("👍" :: Text)] <> media)
+              ]
+        case Aeson.fromJSON raw of
+          Aeson.Error err -> assertFailure err
+          Aeson.Success event -> do
+            let incoming = Matrix.eventToIncomingMessage matrixRoomEvent{Matrix.event = event}
+            ((.imageUrls) <$> incoming) @?= Just expected
+            ((.imageUrls) <$> Matrix.matrixReferencedMessage event) @?= Just expected
+            when (eventType == "m.sticker") $
+              ((.text) <$> incoming) @?= Just "[sticker: 👍]"
+  check "m.sticker" ["url" Aeson..= url] [url]
+  check "m.sticker" [] []
+  check "m.room.message" ["url" Aeson..= url] []
 
 testMatrixSyncFindsRoomInvitations :: IO ()
 testMatrixSyncFindsRoomInvitations = do

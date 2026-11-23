@@ -1010,10 +1010,11 @@ matrixEventImageMediaRefs =
   where
     parse =
       Aeson.withObject "Matrix event" \eventObject -> do
+        eventType <- eventObject Aeson..:? "type"
         content <- eventObject Aeson..:? "content" Aeson..!= Aeson.Object mempty
-        Aeson.withObject "Matrix event content" parseContent content
+        Aeson.withObject "Matrix event content" (parseContent eventType) content
 
-    parseContent contentObject = do
+    parseContent eventType contentObject = do
       msgtype <- contentObject Aeson..:? "msgtype" Aeson..!= ("" :: Text)
       url <- contentObject Aeson..:? "url"
       encrypted <- contentObject Aeson..:? "file" >>= traverse parseEncryptedFile
@@ -1025,7 +1026,7 @@ matrixEventImageMediaRefs =
             , matrixMediaRefMimeType = nonEmptyText =<< mimeType
             , matrixMediaRefEncrypted = encryptedFile
             }
-        | msgtype == "m.image"
+        | eventType == Just ("m.sticker" :: Text) || msgtype == "m.image"
         , (imageUrl, encryptedFile) <- maybeToList (matrixImageContentRef url encrypted)
         ]
 
