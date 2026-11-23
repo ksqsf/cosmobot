@@ -155,6 +155,8 @@ instance ChatDriver driver => ChatDriver (NormalizingChatDriver driver) where
     fromMaybe False <$> withChatDriverMaybe message "set member title" do
       Just <$> setMemberTitle driver message userId title
 
+  setRunTyping (NormalizingChatDriver driver) = setRunTyping driver
+
   setTyping (NormalizingChatDriver driver) message timeoutMillis =
     setTyping driver message timeoutMillis
       `catchSync` \err ->
@@ -252,6 +254,9 @@ instance ChatDriver ChatDrivers where
   setMemberTitle drivers message userId title =
     withMessageDriver drivers message \driver ->
       setMemberTitle driver message userId title
+
+  setRunTyping drivers message runId timeout =
+    withMessageDriver drivers message \driver -> setRunTyping driver message runId timeout
 
   setTyping drivers message timeoutMillis =
     withMessageDriver drivers message \driver ->

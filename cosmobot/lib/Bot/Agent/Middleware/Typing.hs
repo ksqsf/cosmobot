@@ -26,7 +26,7 @@ withTypingNotification
 withTypingNotification program =
   program
     { aroundAgentRun = \context action ->
-        withTypingScope message (program.aroundAgentRun context action)
+        withTypingScope message program.runId (program.aroundAgentRun context action)
     }
   where
     message =
@@ -35,12 +35,13 @@ withTypingNotification program =
 withTypingScope
   :: (Chat.Chat :> es, Concurrency.Concurrency :> es, KatipE :> es, Resource.Resource :> es)
   => IncomingMessage
+  -> Text
   -> Stream (Of Output) (Eff es) Result
   -> Stream (Of Output) (Eff es) Result
-withTypingScope message stream = do
+withTypingScope message runId stream = do
   StreamUtil.bracketStream
-    (Concurrency.fork "agent.typing" (typingNotificationLoop message))
-    cancelAndAwaitTyping
+    (Concurrency.fork "agent.typing" (typingNotificationLoop message runId))
+    (\worker -> cancelAndAwaitTyping worker >> safeSetTyping message runId Nothing)
     \_ -> stream
 
 cancelAndAwaitTyping :: Concurrency.Concurrency :> es => Concurrency.Handle -> Eff es ()
@@ -51,19 +52,21 @@ cancelAndAwaitTyping typingHandle = do
 typingNotificationLoop
   :: (Chat.Chat :> es, Concurrency.Concurrency :> es, KatipE :> es)
   => IncomingMessage
+  -> Text
   -> Eff es ()
-typingNotificationLoop message = do
-  safeSetTyping message typingNotificationTimeoutMillis
+typingNotificationLoop message runId = do
+  safeSetTyping message runId (Just typingNotificationTimeoutMillis)
   Concurrency.sleepMicroseconds typingNotificationRefreshMicroseconds
-  typingNotificationLoop message
+  typingNotificationLoop message runId
 
 safeSetTyping
   :: (Chat.Chat :> es, KatipE :> es)
   => IncomingMessage
-  -> Int
+  -> Text
+  -> Maybe Int
   -> Eff es ()
-safeSetTyping message timeoutMillis =
-  Chat.setTyping message timeoutMillis
+safeSetTyping message runId timeoutMillis =
+  Chat.setRunTyping message runId timeoutMillis
     `catchSync` \err -> do
       let platform = message.platform
           chatId = message.chatId

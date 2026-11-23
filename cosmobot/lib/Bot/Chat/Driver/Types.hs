@@ -110,6 +110,10 @@ class ChatDriver driver where
   setMemberTitle _ _ _ _ =
     pure False
 
+  -- A missing timeout releases this run's typing notification.
+  setRunTyping :: ChatDriverEffects driver es => driver -> IncomingMessage -> Text -> Maybe Int -> Eff es ()
+  setRunTyping driver message _ timeout = for_ timeout (setTyping driver message)
+
   setTyping :: ChatDriverEffects driver es => driver -> IncomingMessage -> Int -> Eff es ()
   setTyping _ _ _ =
     pure ()

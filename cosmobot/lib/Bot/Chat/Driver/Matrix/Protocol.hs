@@ -27,6 +27,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import qualified Effectful.Concurrent.STM as STM
 import qualified Effectful.Concurrent.MVar as MVar
 import qualified Effectful.Prim.IORef as IORef
 import GHC.Clock (getMonotonicTimeNSec)
@@ -72,9 +73,12 @@ instance IsString MatrixEventId where
   fromString =
     matrixEventId . Text.pack
 
+data RoomTyping = UpdatingTyping | ActiveTyping !(Set Text)
+
 data MatrixDriver = MatrixDriver
   { config :: !Config
   , auth :: !MatrixAuth
+  , typingRooms :: !(STM.TVar (Map MatrixRoomId RoomTyping))
   , eventIds :: !(IORef.IORef (Map Text MatrixEventId))
   , streamTextMessages :: !(IORef.IORef (Map MatrixEventId MatrixEditMessageRequest))
   , directRoomIds :: !(IORef.IORef (Set MatrixRoomId))
@@ -90,6 +94,7 @@ newMatrixDriver
   => Config
   -> Eff es MatrixDriver
 newMatrixDriver cfg = do
+  typingRooms <- STM.atomically (STM.newTVar Map.empty)
   eventIds <- IORef.newIORef Map.empty
   streamTextMessages <- IORef.newIORef Map.empty
   directRoomIdsRef <- IORef.newIORef (Set.fromList (matrixRoomId <$> cfg.directRooms))
@@ -103,6 +108,7 @@ newMatrixDriver cfg = do
   pure MatrixDriver
     { config = cfg
     , auth
+    , typingRooms
     , eventIds
     , streamTextMessages
     , directRoomIds = directRoomIdsRef
@@ -1361,6 +1367,7 @@ data SetTypingRequest = SetTypingRequest
   deriving (Show, Generic)
 
 instance Aeson.ToJSON SetTypingRequest where
+  toJSON SetTypingRequest{timeout = 0} = Aeson.object ["typing" Aeson..= False]
   toJSON SetTypingRequest{timeout} =
     Aeson.object
       [ "typing" Aeson..= True

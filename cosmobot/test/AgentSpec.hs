@@ -188,7 +188,7 @@ data AgentMockChatDriver es = AgentMockChatDriver
   , agentMessageOutPolicy :: IncomingMessage -> Eff es Chat.MessageOutPolicy
   , agentFetchMessage :: IncomingMessage -> MessageId -> Eff es (Maybe ReferencedMessage)
   , agentUserAvatar :: IncomingMessage -> Text -> Eff es (Maybe Aeson.Value)
-  , agentSetTyping :: IncomingMessage -> Int -> Eff es ()
+  , agentSetRunTyping :: IncomingMessage -> Text -> Maybe Int -> Eff es ()
   }
 
 instance Driver.ChatDriver (AgentMockChatDriver es0) where
@@ -202,7 +202,7 @@ instance Driver.ChatDriver (AgentMockChatDriver es0) where
   messageOutPolicy driver = driver.agentMessageOutPolicy
   getMessageContent driver = driver.agentFetchMessage
   getUserAvatar driver = driver.agentUserAvatar
-  setTyping driver = driver.agentSetTyping
+  setRunTyping driver = driver.agentSetRunTyping
 
 defaultAgentMockChatDriver :: AgentMockChatDriver es
 defaultAgentMockChatDriver =
@@ -214,7 +214,7 @@ defaultAgentMockChatDriver =
     , agentMessageOutPolicy = \_ -> pure (Chat.ChunkedMessage 1800)
     , agentFetchMessage = \_ _ -> pure Nothing
     , agentUserAvatar = \_ _ -> pure Nothing
-    , agentSetTyping = \_ _ -> pure ()
+    , agentSetRunTyping = \_ _ _ -> pure ()
     }
 
 data ChatMock = ChatMock
@@ -3330,10 +3330,14 @@ testTypingNotificationRunsConcurrently = do
       . EffectfulResource.runResource
       . ConcurrencyManager.runConcurrencyManager
       $ do
+          started <- MVar.newEmptyMVar
           blocked <- MVar.newEmptyMVar
+          released <- MVar.newEmptyMVar
           Chat.runChatWith
             defaultAgentMockChatDriver
-              { agentSetTyping = \_ _ -> MVar.takeMVar blocked
+              { agentSetRunTyping = \_ runId -> \case
+                  Just _ -> MVar.putMVar started runId >> MVar.takeMVar blocked
+                  Nothing -> MVar.putMVar released runId
               }
             do
               runtime <- startTestRuntime maxBound agentContext []
@@ -3345,11 +3349,12 @@ testTypingNotificationRunsConcurrently = do
                     , turnsUsed = 0
                     , tokenUsage = Nothing
                     }
-              timeout 1_000_000 $
-                S.next $
+              timeout 1_000_000 $ do
+                void $ S.next $
                   (Agent.withTypingNotification runtime).aroundAgentRun
                     HList.HNil
-                    (pure result)
+                    (lift (MVar.takeMVar started >>= liftIO . (@?= runtime.runId)) >> pure result)
+                MVar.takeMVar released >>= liftIO . (@?= runtime.runId)
   assertBool "agent action should not wait for typing HTTP" (isJust completed)
 
 testAskHandlerSystemContextIncludesConfiguredBotAndSenderIds :: IO ()

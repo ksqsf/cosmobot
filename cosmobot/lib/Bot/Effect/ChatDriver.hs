@@ -33,6 +33,7 @@ module Bot.Effect.ChatDriver
   , mentionUser
   , setMemberTitle
   , setTyping
+  , setRunTyping
   , incomingMessages
   , runChatDriverWithHandler
   , chatDriverEffectHandler
@@ -125,6 +126,7 @@ data ChatDriver :: Effect where
     -> Text
     -> Text
     -> ChatDriver m Bool
+  SetRunTyping :: IncomingMessage -> Text -> Maybe Int -> ChatDriver m ()
   SetTyping
     :: IncomingMessage
     -> Int
@@ -239,6 +241,9 @@ setMemberTitle :: ChatDriver :> es => IncomingMessage -> Text -> Text -> Eff es 
 setMemberTitle message userId title =
   send (SetMemberTitle message userId title)
 
+setRunTyping :: ChatDriver :> es => IncomingMessage -> Text -> Maybe Int -> Eff es ()
+setRunTyping message runId timeout = send (SetRunTyping message runId timeout)
+
 setTyping :: ChatDriver :> es => IncomingMessage -> Int -> Eff es ()
 setTyping message timeout =
   send (SetTyping message timeout)
@@ -299,6 +304,8 @@ chatDriverEffectHandler driver _ = \case
     Driver.mentionUser driver message userId body
   SetMemberTitle message userId title ->
     Driver.setMemberTitle driver message userId title
+  SetRunTyping message runId timeout ->
+    Driver.setRunTyping driver message runId timeout
   SetTyping message timeout ->
     Driver.setTyping driver message timeout
   IncomingMessages ->

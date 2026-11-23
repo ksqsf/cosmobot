@@ -42,6 +42,7 @@ import qualified Data.ByteString.Char8 as ByteStringChar8
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import qualified Effectful.Concurrent.STM as STM
 import Test.Tasty
 import Test.Tasty.HUnit
 
@@ -56,6 +57,27 @@ testQqSendTimeout = do
   QQProtocol.withSendTimeout query @?= query
   assertBool "outer wait leaves time for the NapCat response" (QQProtocol.qqActionTimeoutMicroseconds > 120000 * 1000)
 
+testRoomTyping :: Assertion
+testRoomTyping = do
+  for_ [("a", "b"), ("b", "a")] \(first, lastRun) -> do
+    events <- IORef.newIORef []
+    runEff . runConcurrent $ do
+      rooms <- STM.atomically (STM.newTVar Map.empty)
+      let update room run timeout = Matrix.updateRoomTyping rooms room run timeout
+            (\millis -> liftIO $ IORef.modifyIORef' events (<> [(room, millis)]))
+      update "room" "a" (Just 30)
+      update "room" "b" (Just 30)
+      update "room" "a" (Just 30)
+      update "other" "a" (Just 30)
+      update "room" first Nothing
+      update "other" "a" Nothing
+      update "room" lastRun Nothing
+      update "room" first Nothing
+      empty <- STM.atomically (Map.null <$> STM.readTVar rooms)
+      liftIO $ assertBool "finished rooms released" empty
+    IORef.readIORef events >>= (@?= [("room",30), ("room",30), ("room",30), ("other",30), ("other",0), ("room",0)])
+  Aeson.toJSON (MatrixProtocol.SetTypingRequest 0) @?= Aeson.object ["typing" Aeson..= False]
+
 main :: IO ()
 main =
   defaultMain $
@@ -67,6 +89,7 @@ main =
       , testCase "QQ market face records its summary" testQqMarketFaceRecordsSummary
       , testCase "QQ group info exposes its display name" testQqGroupInfoDisplayName
       , testCase "QQ sends allow 120 seconds within the outer wait" testQqSendTimeout
+      , testCase "Matrix clears typing when the last session in a room finishes" testRoomTyping
       , testCase "Matrix room state exposes its display name" testMatrixRoomDisplayName
       , testCase "Discord channel metadata exposes its display name" testDiscordChannelDisplayName
       , testCase "incoming message log is compact and multiline" testIncomingMessageLog

@@ -10,7 +10,8 @@ Stability   : experimental
 -}
 
 module Bot.Chat.Driver.Matrix
-  ( banMemberRequest
+  ( updateRoomTyping
+  , banMemberRequest
   , MatrixDriver
   , Config (..)
   , newMatrixDriver
@@ -64,6 +65,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import qualified Effectful.Concurrent.STM as STM
 import Effectful.FileSystem (FileSystem)
 import qualified Effectful.FileSystem as FileSystem
 import qualified Effectful.Prim.IORef as IORef
@@ -148,6 +150,11 @@ instance Driver.ChatDriver MatrixDriver where
 
   mentionUser (MatrixDriver driver) =
     mentionUserMatrix driver
+
+  setRunTyping (MatrixDriver driver) message runId timeout =
+    for_ (viaNonEmpty head message.chatAliases) \alias -> do
+      let roomId = matrixRoomId alias
+      updateRoomTyping driver.typingRooms roomId runId timeout (typing driver roomId)
 
   setTyping (MatrixDriver driver) message timeoutMs =
     case viaNonEmpty head message.chatAliases of
@@ -313,6 +320,30 @@ fetchJoinedMembers driver roomId =
 downloadMedia :: (HTTP.HTTP :> es, IOE :> es, KatipE :> es, Concurrent :> es, Prim :> es) => Protocol.MatrixDriver -> Text -> Eff es (Maybe MatrixDownloadedMedia)
 downloadMedia driver mxcRef =
   maybeCall driver (MatrixDownloadMedia mxcRef)
+
+-- Serialize requests within each room so a late stop cannot overtake a new start.
+updateRoomTyping
+  :: Concurrent :> es
+  => STM.TVar (Map MatrixRoomId RoomTyping)
+  -> MatrixRoomId -> Text -> Maybe Int -> (Int -> Eff es ()) -> Eff es ()
+updateRoomTyping rooms roomId runId timeout notify = mask \restore -> do
+  active <- STM.atomically do
+    known <- STM.readTVar rooms
+    owners <- case Map.lookup roomId known of
+      Just UpdatingTyping -> STM.retry
+      Just (ActiveTyping runs) -> pure runs
+      Nothing -> pure Set.empty
+    STM.writeTVar rooms (Map.insert roomId UpdatingTyping known)
+    pure owners
+  let remaining = case timeout of
+        Just _ -> Set.insert runId active
+        Nothing -> Set.delete runId active
+      release = STM.atomically $ STM.modifyTVar' rooms $
+        if Set.null remaining then Map.delete roomId else Map.insert roomId (ActiveTyping remaining)
+      sendUpdate = case timeout of
+        Just millis -> notify millis
+        Nothing -> when (Set.member runId active && Set.null remaining) (notify 0)
+  restore sendUpdate `finally` release
 
 typing :: (HTTP.HTTP :> es, IOE :> es, KatipE :> es, Concurrent :> es, Prim :> es) => Protocol.MatrixDriver -> MatrixRoomId -> Int -> Eff es ()
 typing driver roomId timeoutMs =
