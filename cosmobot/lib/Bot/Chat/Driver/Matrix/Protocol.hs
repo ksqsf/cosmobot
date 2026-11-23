@@ -125,6 +125,10 @@ runMatrixClient
   -> Eff es a
 runMatrixClient driver =
   interpret \_ -> \case
+    Matrix.MatrixUploadFile path name mime -> do
+      configured <- maybe (throwIO MatrixDriverNotConfigured) pure driver
+      uploaded <- call configured (MatrixUploadMedia path name mime)
+      pure uploaded.contentUri
     Matrix.MatrixClientCall request ->
       maybe
         (throwIO MatrixDriverNotConfigured)

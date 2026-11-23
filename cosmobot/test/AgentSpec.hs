@@ -1120,6 +1120,37 @@ testMatrixRequestToolScope = do
   assertBool "matrix request is hidden outside Matrix" (not (AgentTool.toolAllowed tool superuserContext))
   assertBool "matrix request is hidden from Matrix non-superusers" (not (AgentTool.toolAllowed tool matrixUser))
   assertBool "matrix request is available to Matrix superusers" (AgentTool.toolAllowed tool matrixAdmin)
+  answers <- IORef.newIORef []
+  captured <- IORef.newIORef []
+  uploads <- IORef.newIORef ([] :: [(FilePath, Text, Text)])
+  let info = Media.MediaFileInfo "mf_test_image" "media:mf_test_image" "" "image/png" (Just "original.png") "/cache/test" 4 0 0 True
+  runAgentCapturingMessages captured answers (ChatMock Nothing Nothing Nothing)
+    $ interpose (\env -> \case
+        Media.GetMediaFileInfo "mf_test_image" -> pure (Just info)
+        op -> passthrough env op)
+    $ interpose (\env -> \case
+        Matrix.MatrixUploadFile path name mime -> do
+          liftIO $ IORef.modifyIORef' uploads ((path, name, mime) :)
+          pure "mxc://example.org/test"
+        op -> passthrough env op) do
+      run <- AgentTool.startTool tool matrixAdmin
+      let upload path mediaId extra = run testToolCallMetadata $ Aeson.object $
+            [ "method" Aeson..= ("POST" :: Text)
+            , "path" Aeson..= (path :: [Text])
+            , "media_id" Aeson..= (mediaId :: Text)
+            ] <> extra
+          endpoint = ["_matrix", "media", "v3", "upload"]
+      success <- upload endpoint "mf_test_image" ["query" Aeson..= Aeson.object ["filename" Aeson..= ("room.png" :: Text)]]
+      liftIO $ AgentTypes.toolResultContent success @?= "{\"content_uri\":\"mxc://example.org/test\"}"
+      cached <- upload endpoint "media:mf_test_image" []
+      liftIO $ AgentTypes.toolResultContent cached @?= AgentTypes.toolResultContent success
+      missing <- upload endpoint "media:mf_missing" []
+      liftIO $ assertBool "missing media rejected" (isJust (AgentTypes.toolResultFailure missing))
+      conflict <- upload endpoint "mf_test_image" ["body" Aeson..= Aeson.Null]
+      liftIO $ assertBool "explicit JSON body conflicts with upload" ("either media_id or body" `Text.isInfixOf` AgentTypes.toolResultContent conflict)
+      invalid <- upload ["_matrix", "client", "v3", "sync"] "mf_test_image" []
+      liftIO $ assertBool "wrong upload endpoint rejected" ("media_id requires POST" `Text.isInfixOf` AgentTypes.toolResultContent invalid)
+  IORef.readIORef uploads >>= (@?= [("/cache/test", "original.png", "image/png"), ("/cache/test", "room.png", "image/png")])
 
 testStructuredSubagents :: IO ()
 testStructuredSubagents = for_ ["running", "ready", "wait_all", "wait_any", "query", "foreign_wait", "failure", "budget"] \mode -> do
@@ -6478,6 +6509,7 @@ runAgentWithToolMessageCapture maxTurns context tools transcript recorded rememb
 runTestMatrix :: Eff (Matrix.Matrix : es) a -> Eff es a
 runTestMatrix =
   interpret \_ -> \case
+    Matrix.MatrixUploadFile _ _ _ -> pure "mxc://example.org/test"
     Matrix.MatrixClientCall _ ->
       pure Aeson.Null
 

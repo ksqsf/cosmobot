@@ -6,6 +6,7 @@ Stability   : experimental
 
 module Bot.Agent.Tools.Media
   ( readMediaTextTool
+  , mediaRef
   , mediaToFileTool
   , sendMediaTool
   )
