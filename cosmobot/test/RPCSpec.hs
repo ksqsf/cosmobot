@@ -3,6 +3,7 @@ module Main (main) where
 import qualified Bot.Storage.AgentTranscript as AgentTranscript
 import qualified Bot.LLM.Types as LLM
 import Bot.Prelude
+import qualified Control.Exception as Exception
 import Bot.Chat.Driver.Types
 import qualified Bot.ChatLog.Record as ChatLogRecord
 import qualified Bot.Chat.Types as Chat
@@ -54,6 +55,7 @@ import qualified Data.ByteString.Lazy as LazyByteString
 import Data.Bits ((.&.))
 import qualified Data.ByteString as ByteString
 import qualified Data.IORef as IORef
+import qualified Data.Text.Lazy.Builder as TextBuilder
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import qualified Data.Text.IO as TextIO
@@ -137,6 +139,7 @@ main =
       , testCase "chat.history pages backward across fork ancestry" testChatHistoryPagination
       , testCase "chat.rename_session and chat.delete_session update durable storage" testRenameAndDeleteSession
       , testCase "chat.delete_session cascades fork descendants" testDeleteSessionCascadesForkDescendants
+      , testCase "cancelled connection logging still unregisters the client" testCancelledConnectionLog
       , testCase "websocket server authenticates and handles JSON-RPC requests" testWebSocketServerAuthenticatesAndHandlesRequests
       , testCase "websocket frames and messages have bounded sizes" testWebSocketFramesAndMessagesHaveBoundedSizes
       , testCase "HTTP server rejects non-RPC paths" testHttpServerRejectsNonRpcPaths
@@ -1690,6 +1693,30 @@ testDeleteSessionCascadesForkDescendants =
     deleteResponse @?= responseResult (Aeson.object ["sessionId" Aeson..= ("root-1" :: Text), "deleted" Aeson..= True])
     listResponse @?= responseResult (Aeson.object ["sessions" Aeson..= ([] :: [Aeson.Value])])
     branchSendResponse @?= responseError "not_found" "Session not found"
+
+testCancelledConnectionLog :: IO ()
+testCancelledConnectionLog = do
+  unregistered <- IORef.newIORef False
+  let scribe = mempty{scribePermitItem = \item -> do
+        case TextBuilder.toLazyText (unLogStr (_itemMessage item)) of
+          "RPC client 1 connected" -> Exception.throwIO ThreadKilled
+          "RPC client 1 unregistered" -> IORef.writeIORef unregistered True
+          _ -> pure ()
+        pure False}
+  result <- timeout 5_000_000 $ runRpcServerTest do
+    registerScribe "cancellation-test" scribe defaultScribeSettings
+    state <- RPC.newRpcState
+    bracket (liftIO (WS.makeListenSocket "127.0.0.1" 0)) (liftIO . Socket.close) \listener -> do
+      port <- fromIntegral <$> liftIO (Socket.socketPort listener)
+      let cfg = RPCConfig.Config{enabled = True, host = "127.0.0.1", port, token = "secret", allowedBrowserOrigins = []}
+          client = liftIO $ WS.runClientWith "127.0.0.1" port "/rpc" WS.defaultConnectionOptions
+            [("Authorization", "Bearer secret")] (const (pure ()))
+      Async.withAsync client \_ ->
+        bracket (fst <$> liftIO (Socket.accept listener)) (liftIO . Socket.close) \sock -> do
+          pending <- liftIO (WS.makePendingConnection sock WS.defaultConnectionOptions)
+          try @AsyncException (RPCServer.rpcServerApp cfg state RPCServer.noRpcServerCallbacks pending)
+  result @?= Just (Left ThreadKilled)
+  IORef.readIORef unregistered >>= assertBool "connection cleanup did not run"
 
 testWebSocketServerAuthenticatesAndHandlesRequests :: IO ()
 testWebSocketServerAuthenticatesAndHandlesRequests = do

@@ -194,6 +194,7 @@ main = defaultMain $ testGroup "resource"
   , testCase "nested leases retain the outer user's cancellation handle" testNestedLeases
   , testCase "untracked leases block destruction and rename until released" testUntrackedLease
   , testCase "cancelled cleanup restores resource availability" testCancelledCleanup
+  , testCase "cancelled destruction while awaiting a user preserves the lease" testCancelledAwaitUser
   , testCase "failed persistence destroys the new object exactly once" testPersistenceCleanupOnce
   , testCase "cancellation during lease persistence releases the lease" testCancelledLeasePersistence
   , testCase "Podman sandbox arguments preserve isolation" testPodmanArguments
@@ -786,6 +787,41 @@ testCancelledCleanup = runManaged do
   MVar.putMVar finish ()
   Resource.withResource @BlockingObject access resourceId Nothing (const (pure ()))
     >>= liftIO . (@?= Right ())
+
+testCancelledAwaitUser :: Assertion
+testCancelledAwaitUser = for_ [False, True] \releaseBeforeRollback -> runManaged do
+  (testInit, _) <- newTestInit "await-user" False
+  resourceId <- Resource.create @TestObject Resource.Init{message = ownerMessage, arguments = testInit} >>= expectRight
+  access <- expectRight (Resource.accessFromMessage ownerMessage)
+  userReady <- MVar.newEmptyMVar
+  userFinish <- MVar.newEmptyMVar
+  awaiting <- MVar.newEmptyMVar @_ @()
+  user <- Concurrency.forkWithHandle "lease" \leaseHandle ->
+    void $ Resource.withResource @TestObject access resourceId (Just leaseHandle) \_ ->
+      MVar.putMVar userReady () >> MVar.takeMVar userFinish
+  MVar.takeMVar userReady
+  worker <- Concurrency.fork "interrupted destroy" $
+    interpose @Concurrency.Concurrency (\env op -> case op of
+      Concurrency.Cancel target | target == user.handleId -> MVar.putMVar awaiting () >> threadDelay maxBound $> True
+      _ -> passthrough env op) $
+      void (Resource.destroy access resourceId)
+  MVar.takeMVar awaiting
+  Resource.withResource @TestObject access resourceId Nothing (const (pure ()))
+    >>= liftIO . (@?= Left Resource.ResourceUnavailable)
+  let releaseLease = MVar.putMVar userFinish () >> Concurrency.await user
+  when releaseBeforeRollback releaseLease
+  void (Concurrency.cancel worker.handleId)
+  Resource.withResource @TestObject access resourceId Nothing (const (pure ()))
+    >>= liftIO . (@?= Right ())
+  renamed <- if releaseBeforeRollback
+    then do
+      Resource.rename access resourceId "released" >>= liftIO . (@?= Right "released")
+      pure "released"
+    else do
+      Resource.rename access resourceId "still-in-use" >>= liftIO . (@?= Left Resource.ResourceUnavailable)
+      releaseLease
+      pure resourceId
+  Resource.destroy access renamed >>= liftIO . (@?= Right ())
 
 testPersistenceCleanupOnce :: Assertion
 testPersistenceCleanupOnce = runEff $ runConcurrent $ runPrim $ startKatipE "resource-spec" "test" $

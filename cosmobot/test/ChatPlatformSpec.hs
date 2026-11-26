@@ -16,7 +16,9 @@ import qualified Network.HTTP.Client as Client
 import qualified Network.HTTP.Client.MultipartFormData as Multipart
 import qualified Bot.HTTP as HTTPTransport
 import qualified Control.Retry as Retry
+import qualified Bot.Effect.HTTP as HTTP
 import qualified Control.Exception as Exception
+import qualified System.Timeout as Timeout
 import qualified Data.IORef as IORef
 import qualified Network.HTTP.Req as Req
 import qualified Network.HTTP.Types as HTTPTypes
@@ -126,6 +128,8 @@ main =
       , testCase "Telegram CommonMark renders rich media blocks" testTelegramCommonMarkRendersRichMedia
       , testCase "Telegram ok false becomes TelegramException description" testTelegramOkFalseBecomesTelegramExceptionDescription
       , testCase "Telegram rate limits have bounded retries" testTelegramRateLimitRetries
+      , testCase "Telegram polling propagates a permanent failure without retrying" testTelegramPollingPermanentFailure
+      , testCase "Telegram poll retry runs outside the exception handler" testTelegramPollingRetryMasking
       , testCase "Telegram transport does not replay failed sends" testTelegramTransportNoRetries
       , testCase "Telegram errors retain metadata and redact credentials" testTelegramErrorMetadata
       , testCase "Matrix message converts to incoming message" testMatrixMessageConvertsToIncomingMessage
@@ -818,6 +822,36 @@ testTelegramRateLimitRetries = do
       (const (throwIO Exception.ThreadKilled))
       (throwIO (limited (Just 1)) :: Eff '[IOE] ())
   cancelled @?= Left Exception.ThreadKilled
+
+testTelegramPollingPermanentFailure :: IO ()
+testTelegramPollingPermanentFailure = do
+  let failure = Telegram.TelegramAPIError 401 "Unauthorized" Nothing
+  result <- Timeout.timeout 1_000_000 $ runEff $ runConcurrent $ startKatipE "telegram-test" "test" $
+    interpret @HTTP.HTTP (\_ _ -> throwIO failure) (try @Telegram.TelegramException (TelegramProtocol.getUpdatesRetrying pollingDriver 0))
+  case result of
+    Just (Left err) -> err @?= failure
+    _ -> assertFailure "polling did not propagate the permanent failure"
+
+testTelegramPollingRetryMasking :: IO ()
+testTelegramPollingRetryMasking = do
+  attempts <- IORef.newIORef []
+  let limited = Telegram.TelegramAPIError 429 "Too many requests" $
+        Just (Telegram.TelegramResponseParameters (Just 0) Nothing)
+  result <- Timeout.timeout 2_000_000 $ runEff $ runConcurrent $ startKatipE "telegram-test" "test" $
+    interpret @HTTP.HTTP (\_ -> \case
+      HTTP.RunReqWithConfig _ _ -> do
+        state <- liftIO Exception.getMaskingState
+        count <- liftIO $ IORef.atomicModifyIORef' attempts (\states -> (state : states, length states + 1))
+        if count <= 3 then throwIO limited else throwIO ThreadKilled
+      _ -> throwIO (Exception.ErrorCall "unexpected HTTP operation")) $
+        try @Exception.AsyncException (TelegramProtocol.getUpdatesRetrying pollingDriver 0)
+  case result of
+    Just (Left Exception.ThreadKilled) -> pure ()
+    _ -> assertFailure "expected cancellation on the fourth HTTP attempt"
+  IORef.readIORef attempts >>= (@?= replicate 4 Exception.Unmasked)
+
+pollingDriver :: TelegramProtocol.TelegramDriver
+pollingDriver = TelegramProtocol.newTelegramDriver (Telegram.Config "test" [] [] [] [] [])
 
 testTelegramTransportNoRetries :: IO ()
 testTelegramTransportNoRetries = do

@@ -39,7 +39,7 @@ import qualified Effectful.Concurrent.MVar as MVar
 
 data Availability
   = Available !(Map Concurrency.Handle Int) !Int
-  | Destroying
+  | Destroying !(Map Concurrency.Handle Int) !Int
 
 data SomeResource es = SomeResource
   { owner :: !ResourceOwner
@@ -383,7 +383,7 @@ listMatchingIn stateRef access matches = do
 
     isAvailable = \case
       Available{} -> True
-      Destroying -> False
+      Destroying{} -> False
 
 detailIn
   :: (Prim :> es, IOE :> es)
@@ -412,12 +412,12 @@ destroyIn
   -> ResourceAccess
   -> ResourceId
   -> Eff es (Either ResourceError ())
-destroyIn stateRef access resourceId =
+destroyIn stateRef access resourceId = mask \restore ->
   beginDestroy stateRef access resourceId >>= \case
     Left err -> pure (Left err)
     Right (users, cleanup, persistent) -> do
-      traverse_ cancelAndAwait users
-      finishDestroy stateRef resourceId cleanup persistent
+      restore (traverse_ cancelAndAwait users) `onException` rollbackDestroy stateRef resourceId
+      finishDestroy stateRef resourceId (restore cleanup) persistent
 
 renameIn
   :: (Storage.Storage :> es, Concurrent :> es, Prim :> es, IOE :> es)
@@ -465,7 +465,7 @@ beginRename stateRef access resourceId newId gate =
         | Map.member newId state.resources || any ((== newId) . fst) state.creating ->
             (state, Left ResourceNameAlreadyExists)
         | otherwise ->
-            let renamed = resource{availability = Destroying}
+            let renamed = resource{availability = Destroying Map.empty 0}
                 resources = Map.insert newId renamed (Map.delete resourceId state.resources)
                 -- Keep the source name reserved for rollback, and make shutdown
                 -- await this operation just as it awaits in-flight creation.
@@ -476,7 +476,7 @@ beginRename stateRef access resourceId newId gate =
   where
     isAvailableWithoutUsers = \case
       Available _ activeUses -> activeUses == 0
-      Destroying -> False
+      Destroying{} -> False
 
 finishRename :: Prim :> es => IORef (ManagerState es) -> ResourceId -> Eff es ()
 finishRename stateRef resourceId =
@@ -617,7 +617,7 @@ beginDestroy stateRef access resourceId =
         | not (mayAccess access resource) -> (state, Left ResourceNotFoundOrNotOwned)
         | Available users activeUses <- resource.availability
         , activeUses == sum (Map.elems users) ->
-            let updated = resource{availability = Destroying}
+            let updated = resource{availability = Destroying users activeUses}
             in (state{resources = Map.insert resourceId updated state.resources}, Right (Map.keys users, resource.destroy, resource.persistent))
         | otherwise -> (state, Left ResourceUnavailable)
 
@@ -631,19 +631,28 @@ mayAccess access resource = access.superuser || case resource.scope of
 releaseUser :: Prim :> es => IORef (ManagerState es) -> ResourceId -> Maybe Concurrency.Handle -> Eff es ()
 releaseUser stateRef resourceId user =
   atomicModifyIORef' stateRef \state ->
-    let clear resource = case resource.availability of
-          Available users activeUses -> resource
-            { availability = Available (maybe users (\userHandle -> Map.update decrement userHandle users) user) (max 0 (activeUses - 1))
-            }
-          Destroying -> resource
+    let clear resource = resource{availability = case resource.availability of
+          Available users activeUses -> release Available users activeUses
+          Destroying users activeUses -> release Destroying users activeUses
+          }
     in (state{resources = Map.adjust clear resourceId state.resources}, ())
   where
+    release status users activeUses =
+      status (maybe users (\userHandle -> Map.update decrement userHandle users) user) (max 0 (activeUses - 1))
     decrement count = if count <= 1 then Nothing else Just (count - 1)
 
 cancelAndAwait :: Concurrency.Concurrency :> es => Concurrency.Handle -> Eff es ()
 cancelAndAwait userHandle = do
   void (Concurrency.cancel userHandle.handleId)
   Concurrency.await userHandle
+
+rollbackDestroy :: Prim :> es => IORef (ManagerState es) -> ResourceId -> Eff es ()
+rollbackDestroy stateRef resourceId =
+  atomicModifyIORef' stateRef \state ->
+    let restore resource = case resource.availability of
+          Destroying users activeUses -> resource{availability = Available users activeUses}
+          Available{} -> resource
+    in (state{resources = Map.adjust restore resourceId state.resources}, ())
 
 removeDestroyed :: Prim :> es => IORef (ManagerState es) -> ResourceId -> Eff es ()
 removeDestroyed stateRef resourceId =
@@ -696,7 +705,7 @@ beginExpire stateRef now resourceId =
         | Just expiresAt <- resource.expiresAt
         , expiresAt <= now
         , Available _ 0 <- resource.availability ->
-            let updated = resource{availability = Destroying}
+            let updated = resource{availability = Destroying Map.empty 0}
             in (state{resources = Map.insert resourceId updated state.resources}, Just (resource.destroy, resource.persistent))
       _ -> (state, Nothing)
 
@@ -726,11 +735,13 @@ shutdown stateRef = do
     (state{accepting = False}, map snd (Map.elems state.creating))
   traverse_ MVar.takeMVar createGates
   entries <- atomicModifyIORef' stateRef \state ->
-    let mark resource = resource{availability = Destroying}
+    let mark resource = case resource.availability of
+          Available users activeUses -> resource{availability = Destroying users activeUses}
+          Destroying{} -> resource
         entries = Map.elems state.resources
     in (state{resources = Map.map mark state.resources}, entries)
   for_ entries \resource -> do
     case resource.availability of
       Available users _ -> traverse_ cancelAndAwait (Map.keys users)
-      Destroying -> pure ()
+      Destroying users _ -> traverse_ cancelAndAwait (Map.keys users)
     unless resource.persistent $ void (trySync resource.destroy)

@@ -4,6 +4,8 @@
 
 module Main (main) where
 
+import Control.Exception (bracket)
+import Control.Concurrent (threadDelay)
 import Cosmocode (optionsInfo)
 import Cosmocode.RPC
 import Cosmocode.RPC.WebSocket
@@ -22,6 +24,7 @@ import qualified Network.WebSockets as WS
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure)
 import Test.Tasty
 import Test.Tasty.HUnit
+import qualified System.Timeout as Timeout
 
 main :: IO ()
 main = defaultMain $ testGroup "cosmocode"
@@ -29,7 +32,8 @@ main = defaultMain $ testGroup "cosmocode"
   , testCase "CLI parses resume" testCliResume
   , testCase "events update only the active session" testSessionFiltering
   , testCase "decodes chat and agent lifecycle events" testLifecycleEvents
-  , testCase "websocket authenticates, opens, sends, and streams" testWebSocketSmoke ]
+  , testCase "websocket authenticates, opens, sends, and streams" testWebSocketSmoke
+  , testCase "websocket disconnect fails pending and later requests" testWebSocketDisconnect ]
 
 testCliNew :: IO ()
 testCliNew = case execParserPure defaultPrefs optionsInfo ["--token", "secret"] of
@@ -93,6 +97,26 @@ testWebSocketSmoke = do
   sent @?= Right ()
   first @?= Right (Just (MessageUpdated "session-1" "message-2" "streamed"))
   second @?= Right (Just (MessageReceived (SessionMessage "session-1" "message-1" "user" "hello")))
+
+testWebSocketDisconnect :: IO ()
+testWebSocketDisconnect = bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close $ \listener -> do
+  port <- fromIntegral <$> Socket.socketPort listener
+  let server = liftIO $ bracket (fst <$> Socket.accept listener) Socket.close $ \sock -> do
+        pending <- WS.makePendingConnection sock WS.defaultConnectionOptions
+        connection <- WS.acceptRequest pending
+        _ <- WS.receiveData connection :: IO ByteString.ByteString
+        WS.sendClose connection ("test disconnect" :: ByteString.ByteString)
+        -- Keep the socket open so a post-disconnect send can succeed.
+        threadDelay 10_000_000
+      client = runRpcWebSocket "127.0.0.1" port "secret" do
+        first <- openSession
+        event <- receiveServerEvent
+        later <- openSession
+        pure $ case (first, event, later) of
+          (Left reason, Left eventReason, Left laterReason) -> reason == eventReason && reason == laterReason
+          _ -> False
+  result <- Timeout.timeout 2_000_000 $ runEff . runPrim . runConcurrent $ Async.race server client
+  result @?= Just (Right True)
 
 serveOne :: Socket.Socket -> IO ()
 serveOne listenSocket = do

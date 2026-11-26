@@ -15,11 +15,14 @@ import qualified Bot.Effect.Media as Media
 import qualified Bot.Effect.Storage as Storage
 import qualified Bot.Session as Session
 import Bot.Prelude
+import qualified Control.Exception as Exception
 import qualified Bot.Storage.SQLite as StorageSQLite
 import qualified Bot.Storage.Thread as ThreadStore
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as ByteString
+import qualified Data.IORef as IORef
+import qualified Data.Text.Lazy.Builder as TextBuilder
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import qualified Effectful.Concurrent.Async as Async
@@ -75,6 +78,7 @@ main =
       , testCase "ACP client terminal rejects uninitialized active client" testClientTerminalRejectsUninitializedClient
       , testCase "ACP client terminal defaults to unsupported for partial capabilities" testClientTerminalDefaultsToUnsupported
       , testCase "ACP client terminal checks advertised capability" testClientTerminalChecksAdvertisedCapability
+      , testCase "cancelled connection logging still unregisters the client" testCancelledConnectionLog
       , testCase "websocket server authenticates and handles initialize" testWebSocketServerAuthenticatesAndHandlesInitialize
       ]
 
@@ -837,6 +841,31 @@ testClientTerminalChecksAdvertisedCapability =
         ACPEffect.readClientTerminalOutput message "term-1"
     liftIO $
       result @?= Left "ACP client does not support terminal/output."
+
+testCancelledConnectionLog :: IO ()
+testCancelledConnectionLog = do
+  unregistered <- IORef.newIORef False
+  let scribe = mempty{scribePermitItem = \item -> do
+        case TextBuilder.toLazyText (unLogStr (_itemMessage item)) of
+          "ACP client 1 connected" -> Exception.throwIO ThreadKilled
+          "ACP client 1 unregistered" -> IORef.writeIORef unregistered True
+          _ -> pure ()
+        pure False}
+  result <- timeout 5_000_000 $ runAcpStorage do
+    registerScribe "cancellation-test" scribe defaultScribeSettings
+    state <- ACPState.newAcpState
+    threads <- ThreadStore.newThreadStore
+    bracket (liftIO (WS.makeListenSocket "127.0.0.1" 0)) (liftIO . Socket.close) \listener -> do
+      port <- fromIntegral <$> liftIO (Socket.socketPort listener)
+      let cfg = ACPConfig.Config{enabled = True, host = "127.0.0.1", port, token = "secret"}
+          client = liftIO $ WS.runClientWith "127.0.0.1" port "/acp" WS.defaultConnectionOptions
+            [("Authorization", "Bearer secret")] (const (pure ()))
+      Async.withAsync client \_ ->
+        bracket (fst <$> liftIO (Socket.accept listener)) (liftIO . Socket.close) \sock -> do
+          pending <- liftIO (WS.makePendingConnection sock WS.defaultConnectionOptions)
+          try @AsyncException (ACPServer.acpServerApp cfg threads state pending)
+  result @?= Just (Left ThreadKilled)
+  IORef.readIORef unregistered >>= assertBool "connection cleanup did not run"
 
 testWebSocketServerAuthenticatesAndHandlesInitialize :: IO ()
 testWebSocketServerAuthenticatesAndHandlesInitialize = do

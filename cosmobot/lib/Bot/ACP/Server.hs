@@ -135,17 +135,18 @@ serveAcceptedClient
   -> State.AcpState
   -> WS.Connection
   -> Eff es ()
-serveAcceptedClient threads acpState conn = do
-  (clientId, queue) <- State.registerClient acpState
-  $(logDebug) [i|ACP client #{clientId} connected|]
-  (Concurrency.raceTasks_
+serveAcceptedClient threads acpState conn =
+  bracket (State.registerClient acpState) unregister \(clientId, queue) -> do
+    $(logDebug) [i|ACP client #{clientId} connected|]
+    Concurrency.raceTasks_
       [i|acp.client.#{clientId}.writer|]
       (writeQueuedFrames queue conn)
       [i|acp.client.#{clientId}.reader|]
       (readRequestFrames threads acpState clientId queue conn)
-    `catchSync` \err ->
-      $(logDebug) [i|ACP client #{clientId} disconnected: #{displayException err}|])
-    `finally` do
+      `catchSync` \err ->
+        $(logDebug) [i|ACP client #{clientId} disconnected: #{displayException err}|]
+  where
+    unregister (clientId, _) = do
       State.unregisterClient acpState clientId
       $(logDebug) [i|ACP client #{clientId} unregistered|]
 

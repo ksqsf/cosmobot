@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 import tomllib
@@ -39,6 +40,8 @@ for raw_line in sys.stdin:
     params = request.get("params") or {}
 
     if method == "plugin.initialize":
+        if mode == "cancel-startup":
+            signal.alarm(5)  # Bound the lifetime even if the host leaks the worker.
         if mode == "crash":
             raise SystemExit(23)
         if mode == "malformed":

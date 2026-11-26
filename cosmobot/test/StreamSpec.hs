@@ -8,6 +8,7 @@ import qualified Bot.Util.Stream as StreamUtil
 import qualified Data.List as List
 import qualified Data.IORef as IORef
 import qualified Data.Text as Text
+import qualified Effectful.Concurrent.MVar as MVar
 import qualified Effectful.Resource as Resource
 import qualified Streaming
 import qualified Streaming.Prelude as S
@@ -22,6 +23,8 @@ main =
     testGroup "stream"
       [ testCase "empty merge terminates" testEmptyMerge
       , testCase "all failed inputs propagate failure" testAllInputsFail
+      , testCase "cancelled pump reports completion even with a full queue" testCancelledPump
+      , testCase "failure starting second pump stops the first" testPartialPumpStartup
       , testCase "merge preserves each producer order beyond queue capacity" testMergeOrdering
       , testCase "bracket releases exactly once on completion and failure" testBracketRelease
       , testCase "failed input does not stop merged stream" testFailedInputDoesNotStopMergedStream
@@ -106,6 +109,46 @@ testAllInputsFail = do
   case result of
     Just (Left err) -> (fromException err :: Maybe IOError) @?= Just (userError "producer failure")
     _ -> assertFailure "all-failed merge must propagate the producer exception"
+
+testCancelledPump :: IO ()
+testCancelledPump = do
+  result <- timeout 2_000_000 $ runEff $ runConcurrent $ runPrim $ runTestLog $
+    Resource.runResource $ ConcurrencyManager.runConcurrencyManager do
+      full <- MVar.newEmptyMVar @_ @()
+      firstWorker <- MVar.newEmptyMVar @_ @Concurrency.Handle
+      interpose @Concurrency.Concurrency (\env op -> case op of
+        Concurrency.Fork "stream.merge.1" _ -> do
+          worker <- passthrough env op
+          MVar.putMVar firstWorker worker
+          pure worker
+        Concurrency.Fork "stream.merge.2" _ -> do
+          MVar.takeMVar full
+          worker <- MVar.takeMVar firstWorker
+          void (Concurrency.cancel worker.handleId)
+          passthrough env op
+        _ -> passthrough env op) $ S.toList_ $ StreamUtil.mergeStreams
+        [ S.each [1..1024 :: Int] >> Streaming.lift (MVar.putMVar full ()) >> S.yield (-1)
+        , S.yield 1025
+        ]
+  case result of
+    Nothing -> assertFailure "merge did not finish after cancelling a producer"
+    Just items -> List.sort items @?= [1..1025]
+
+testPartialPumpStartup :: IO ()
+testPartialPumpStartup = do
+  result <- timeout 2_000_000 $ runEff $ runConcurrent $ runPrim $ runTestLog $
+    ConcurrencyManager.runConcurrencyManager do
+      started <- MVar.newEmptyMVar
+      stopped <- MVar.newEmptyMVar
+      outcome <- try @IOError $ Resource.runResource $ interpose @Concurrency.Concurrency (\env op -> case op of
+        Concurrency.Fork "stream.merge.2" _ -> MVar.takeMVar started >> throwIO (userError "second fork")
+        _ -> passthrough env op) $
+        S.toList_ $ StreamUtil.mergeStreams
+          [ Streaming.lift $ (MVar.putMVar started () >> threadDelay maxBound) `finally` MVar.putMVar stopped ()
+          , pure ()
+          ]
+      (outcome :: Either IOError [Int],) <$> MVar.tryTakeMVar stopped
+  result @?= Just (Left (userError "second fork"), Just ())
 
 testMergeOrdering :: IO ()
 testMergeOrdering = do

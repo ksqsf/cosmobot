@@ -183,10 +183,10 @@ runPluginManager pluginDirectory mediaDirectory callbacks action = do
         , operationLock
         , shuttingDown
         }
-  initializeInstalled manager
   let runAction = interpret (runOperation manager) action
       waitForRequiredFailure = MVar.takeMVar requiredFailure
-  outcome <- Async.race runAction waitForRequiredFailure `finally` shutdownAll manager
+  outcome <- (initializeInstalled manager >> Async.race runAction waitForRequiredFailure)
+    `finally` shutdownAll manager
   case outcome of
     Left result -> pure result
     Right failure -> throwIO (RequiredPluginFailed failure)

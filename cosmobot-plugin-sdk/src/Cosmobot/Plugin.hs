@@ -39,7 +39,7 @@ module Cosmobot.Plugin
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, myThreadId, throwTo)
 import Control.Concurrent.MVar
-import Control.Exception (AsyncException, Exception, SomeException, catch, displayException, finally, fromException, mask, onException, throwIO, try)
+import Control.Exception (Exception, SomeAsyncException, SomeException, catch, displayException, finally, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Aeson
 import Data.Aeson.Key qualified as Key
@@ -464,7 +464,7 @@ attemptStartup :: IO a -> IO (Either (Bool, Text) a)
 attemptStartup action = try action >>= \case
   Right value -> pure (Right value)
   Left exception
-    | Just asyncException <- fromException exception -> throwIO (asyncException :: AsyncException)
+    | Just asyncException <- fromException exception -> throwIO (asyncException :: SomeAsyncException)
     | Just processFailure <- fromException exception -> throwIO (processFailure :: ProcessFailure)
     | Just (TransientStartup messageText) <- fromException exception -> pure (Left (True, messageText))
     | otherwise -> pure (Left (False, Text.pack (displayException (exception :: SomeException))))
@@ -564,7 +564,7 @@ finish :: Runtime -> Value -> Either SomeException Value -> IO ()
 finish runtimeValue identifier = \case
   Right result -> respond runtimeValue identifier result
   Left exception
-    | Just (_ :: AsyncException) <- fromException exception -> pure ()
+    | Just (_ :: SomeAsyncException) <- fromException exception -> pure ()
     | Just (RpcFailure code messageText) <- fromException exception -> writeValue runtimeValue (rpcError identifier code messageText)
     | otherwise -> writeValue runtimeValue (rpcError identifier (-32000) (Text.pack (displayException exception)))
 

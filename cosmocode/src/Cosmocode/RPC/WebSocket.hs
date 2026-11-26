@@ -34,7 +34,7 @@ import qualified Network.WebSockets as WS
 data RpcConnection = RpcConnection
   { connection :: !WS.Connection
   , nextRequestId :: !(IORef.IORef Int)
-  , pending :: !(STM.TVar (Map.Map Int (STM.TMVar (Either Text Aeson.Value))))
+  , pending :: !(STM.TVar (Either Text (Map.Map Int (STM.TMVar (Either Text Aeson.Value)))))
   , events :: !(STM.TChan (Either Text (Maybe ServerEvent)))
   , writeLock :: !(MVar.MVar ())
   }
@@ -59,7 +59,7 @@ runRpcWebSocket host port token inner = do
 newRpcConnection :: (Concurrent :> es, Prim :> es) => WS.Connection -> Eff es RpcConnection
 newRpcConnection connection = do
   nextRequestId <- IORef.newIORef 1
-  pending <- STM.atomically (STM.newTVar Map.empty)
+  pending <- STM.atomically (STM.newTVar (Right Map.empty))
   events <- STM.atomically STM.newTChan
   writeLock <- MVar.newMVar ()
   pure RpcConnection{connection, nextRequestId, pending, events, writeLock}
@@ -112,21 +112,24 @@ rpcCall
   -> (Aeson.Value -> AesonTypes.Parser a)
   -> Eff es (Either Text a)
 rpcCall rpcConnection method params parseResult =
-  bracket acquire release \(requestId, waiter) -> do
-    MVar.withMVar rpcConnection.writeLock \_ ->
-      liftIO $ WS.sendTextData rpcConnection.connection (Aeson.encode (requestValue requestId method params))
-    response <- STM.atomically (STM.readTMVar waiter)
-    pure (response >>= decodeResponseValue parseResult)
+  bracket acquire release \case
+    Left reason -> pure (Left reason)
+    Right (requestId, waiter) -> do
+      MVar.withMVar rpcConnection.writeLock \_ ->
+        liftIO $ WS.sendTextData rpcConnection.connection (Aeson.encode (requestValue requestId method params))
+      response <- STM.atomically (STM.readTMVar waiter)
+      pure (response >>= decodeResponseValue parseResult)
   where
     acquire = do
       requestId <- IORef.atomicModifyIORef' rpcConnection.nextRequestId \current -> (current + 1, current)
-      waiter <- STM.atomically do
-        waiter <- STM.newEmptyTMVar
-        STM.modifyTVar' rpcConnection.pending (Map.insert requestId waiter)
-        pure waiter
-      pure (requestId, waiter)
-    release (requestId, _) =
-      STM.atomically (STM.modifyTVar' rpcConnection.pending (Map.delete requestId))
+      STM.atomically $ STM.readTVar rpcConnection.pending >>= \case
+        Left reason -> pure (Left reason)
+        Right pending -> do
+          waiter <- STM.newEmptyTMVar
+          STM.writeTVar rpcConnection.pending (Right (Map.insert requestId waiter pending))
+          pure (Right (requestId, waiter))
+    release registration = for_ registration \(requestId, _) ->
+      STM.atomically (STM.modifyTVar' rpcConnection.pending (fmap (Map.delete requestId)))
 
 decodeResponseValue :: (Aeson.Value -> AesonTypes.Parser a) -> Aeson.Value -> Either Text a
 decodeResponseValue parseResult value =
@@ -161,9 +164,10 @@ resolveResponse :: Concurrent :> es => RpcConnection -> Int -> Aeson.Value -> Ef
 resolveResponse rpcConnection requestId value =
   STM.atomically do
     pending <- STM.readTVar rpcConnection.pending
-    for_ (Map.lookup requestId pending) \waiter -> do
-      STM.modifyTVar' rpcConnection.pending (Map.delete requestId)
-      void (STM.tryPutTMVar waiter (Right value))
+    for_ pending \waiters ->
+      for_ (Map.lookup requestId waiters) \waiter -> do
+        STM.writeTVar rpcConnection.pending (Right (Map.delete requestId waiters))
+        void (STM.tryPutTMVar waiter (Right value))
 
 publishEvent :: Concurrent :> es => RpcConnection -> Either Text (Maybe ServerEvent) -> Eff es ()
 publishEvent rpcConnection =
@@ -173,9 +177,10 @@ failConnection :: Concurrent :> es => RpcConnection -> Text -> Eff es ()
 failConnection rpcConnection reason =
   STM.atomically do
     pending <- STM.readTVar rpcConnection.pending
-    STM.writeTVar rpcConnection.pending Map.empty
-    traverse_ (\waiter -> STM.tryPutTMVar waiter (Left reason)) pending
-    STM.writeTChan rpcConnection.events (Left reason)
+    for_ pending \waiters -> do
+      STM.writeTVar rpcConnection.pending (Left reason)
+      traverse_ (\waiter -> STM.tryPutTMVar waiter (Left reason)) waiters
+      STM.writeTChan rpcConnection.events (Left reason)
 
 decodeServerEvent :: ByteString.ByteString -> Either Text (Maybe ServerEvent)
 decodeServerEvent bytes = do

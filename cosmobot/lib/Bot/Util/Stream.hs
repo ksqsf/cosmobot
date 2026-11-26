@@ -32,21 +32,20 @@ mergeStreams
   -> Stream (Of a) (Eff es) ()
 mergeStreams streams = do
   queue <- S.lift (STM.newTBQueueIO streamQueueCapacity)
+  state <- S.lift (STM.newTVarIO (MergeState (length streams) 0 Nothing))
   bracketStream
-    (traverse
-      (\(index, stream) -> Concurrency.fork [i|stream.merge.#{index}|] (pump queue stream))
-      (zip [(1 :: Int)..] streams))
-    cleanupPumps
-    (\_ -> readMerged (length streams) queue)
+    (startPumps queue state (zip [(1 :: Int)..] streams))
+    (traverse_ cancelAndAwaitPump)
+    (\_ -> readMerged (length streams) queue state)
+  where
+    startPumps _ _ [] = pure []
+    startPumps queue state ((index, stream) : rest) = do
+      worker <- Concurrency.fork [i|stream.merge.#{index}|] (pump queue state stream)
+      ((worker :) <$> startPumps queue state rest) `onException` cancelAndAwaitPump worker
 
 streamQueueCapacity :: Natural
 streamQueueCapacity =
   1024
-
-data MergeEvent a
-  = MergeItem !a
-  | MergeDone
-  | MergeFailed !SomeException
 
 data MergeState = MergeState
   { remaining :: !Int
@@ -57,29 +56,19 @@ data MergeState = MergeState
 readMerged
   :: (KatipE :> es, Concurrent :> es)
   => Int
-  -> STM.TBQueue (MergeEvent a)
+  -> STM.TBQueue a
+  -> STM.TVar MergeState
   -> Stream (Of a) (Eff es) ()
-readMerged streamCount queue =
-  go MergeState{remaining = streamCount, failures = 0, lastFailure = Nothing}
+readMerged streamCount queue state = do
+  next <- S.lift $ STM.atomically $
+    (Right <$> STM.readTBQueue queue) `STM.orElse` do
+      mergeState <- STM.readTVar state
+      STM.check (mergeState.remaining == 0)
+      pure (Left mergeState)
+  case next of
+    Right item -> S.yield item >> readMerged streamCount queue state
+    Left mergeState -> finishMerged mergeState
   where
-    go mergeState
-      | mergeState.remaining <= 0 =
-          finishMerged mergeState
-      | otherwise = do
-          event <- S.lift (STM.atomically (STM.readTBQueue queue))
-          case event of
-            MergeItem item -> do
-              S.yield item
-              go mergeState
-            MergeDone ->
-              go mergeState{remaining = mergeState.remaining - 1}
-            MergeFailed err ->
-              go mergeState
-                { remaining = mergeState.remaining - 1
-                , failures = mergeState.failures + 1
-                , lastFailure = Just err
-                }
-
     finishMerged mergeState
       | mergeState.failures == streamCount
       , Just err <- mergeState.lastFailure = do
@@ -88,10 +77,6 @@ readMerged streamCount queue =
       | otherwise =
           pure ()
 
-cleanupPumps :: Concurrency.Concurrency :> es => [Concurrency.Handle] -> Eff es ()
-cleanupPumps pumps =
-  traverse_ cancelAndAwaitPump pumps
-
 cancelAndAwaitPump :: Concurrency.Concurrency :> es => Concurrency.Handle -> Eff es ()
 cancelAndAwaitPump pumpHandle = do
   void (Concurrency.cancel pumpHandle.handleId)
@@ -99,15 +84,14 @@ cancelAndAwaitPump pumpHandle = do
 
 pump
   :: (KatipE :> es, Concurrent :> es)
-  => STM.TBQueue (MergeEvent a)
+  => STM.TBQueue a
+  -> STM.TVar MergeState
   -> Stream (Of a) (Eff es) ()
   -> Eff es ()
-pump queue stream =
-  (S.mapM_ (writeMergeEvent queue . MergeItem) stream *> writeMergeEvent queue MergeDone)
+pump queue state stream =
+  (S.mapM_ (\item -> STM.atomically (STM.writeTBQueue queue $! item)) stream
     `catchSync` \err -> do
-      $(logError) [i|Merged stream input stopped: #{show err :: String}|]
-      writeMergeEvent queue (MergeFailed err)
-
-writeMergeEvent :: Concurrent :> es => STM.TBQueue (MergeEvent a) -> MergeEvent a -> Eff es ()
-writeMergeEvent queue =
-  STM.atomically . STM.writeTBQueue queue
+      STM.atomically $ STM.modifyTVar' state \s ->
+        s{failures = s.failures + 1, lastFailure = Just err}
+      $(logError) [i|Merged stream input stopped: #{show err :: String}|])
+    `finally` STM.atomically (STM.modifyTVar' state \s -> s{remaining = s.remaining - 1})

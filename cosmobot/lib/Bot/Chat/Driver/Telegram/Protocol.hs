@@ -115,19 +115,23 @@ getUpdatesRetrying
   -> Int
   -> Eff es [Update]
 getUpdatesRetrying driver offset =
-  getUpdates driver offset `catchSync` \err -> do
-    let summary = Text.takeWhile (/= '\n') (toText (displayException err))
-        seconds = case fromException err of
-          Just (TelegramAPIError 429 _ (Just TelegramResponseParameters{retryAfter = Just retrySeconds}))
-            | retrySeconds >= 0 -> retrySeconds
-          _ -> toInteger telegramPollingRetryDelayMicroseconds `div` 1000000
-    $(logWarning) [i|Telegram polling failed; retrying in #{seconds} seconds: #{summary}|]
-    telegramRetryDelay seconds
-    getUpdatesRetrying driver offset
-
-telegramPollingRetryDelayMicroseconds :: Int
-telegramPollingRetryDelayMicroseconds =
-  5 * 1000000
+  trySync (getUpdates driver offset) >>= \case
+    Right updates -> pure updates
+    Left err -> case fromException err >>= pollingRetryDelay of
+      Nothing -> throwIO err
+      Just seconds -> do
+        let summary = Text.takeWhile (/= '\n') (toText (displayException err))
+        $(logWarning) [i|Telegram polling failed; retrying in #{seconds} seconds: #{summary}|]
+        telegramRetryDelay seconds
+        getUpdatesRetrying driver offset
+  where
+    pollingRetryDelay = \case
+      TelegramAPIError 429 _ parameters ->
+        Just (fromMaybe 5 (parameters >>= (.retryAfter) >>= nonnegative))
+      TelegramAPIError code _ _ | code `elem` [408, 500, 502, 503, 504] -> Just 5
+      TelegramTransportError{} -> Just 5
+      _ -> Nothing
+    nonnegative seconds = if seconds >= 0 then Just seconds else Nothing
 
 -- ---------------------------------------------------------------------------
 -- Telegram API
@@ -223,13 +227,11 @@ telegramRetryDelay seconds
 withTelegramRateLimitRetry :: IOE :> es => (Integer -> Eff es ()) -> Eff es a -> Eff es a
 withTelegramRateLimitRetry delay action = go (2 :: Int)
   where
-    go remaining = action `catch` \(err :: TelegramException) ->
-      case err of
-        TelegramAPIError 429 _ (Just TelegramResponseParameters{retryAfter = Just seconds})
-          | remaining > 0, seconds >= 0 -> do
-              delay seconds
-              go (remaining - 1)
-        _ -> throwIO err
+    go remaining = try @TelegramException action >>= \case
+      Right result -> pure result
+      Left (TelegramAPIError 429 _ (Just TelegramResponseParameters{retryAfter = Just seconds}))
+        | remaining > 0, seconds >= 0 -> delay seconds >> go (remaining - 1)
+      Left err -> throwIO err
 
 sanitizeTelegramException :: Show err => Config -> err -> Text
 sanitizeTelegramException cfg err =

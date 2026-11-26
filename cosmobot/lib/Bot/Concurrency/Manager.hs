@@ -33,6 +33,7 @@ data Entries = Entries
 data EntryRuntime = EntryRuntime
   { info :: !Info
   , thread :: !(Async.Async ())
+  , cancelLock :: !(MVar.MVar ())
   }
 
 finishedTaskRetention :: NominalDiffTime
@@ -115,12 +116,14 @@ forkWithHandleIn managerState observeFailure label action = mask \restore -> do
   entryInfo <- newInfo managerState label
   let workerHandle = Handle{handleId = entryInfo.id}
   startGate <- MVar.newEmptyMVar
+  cancelLock <- MVar.newMVar ()
   thread <- Async.async $
     restore (MVar.takeMVar startGate *> runAction managerState observeFailure entryInfo (action workerHandle))
       `finally` retireEntry managerState entryInfo.id
   let runtime = EntryRuntime
         { info = entryInfo
         , thread
+        , cancelLock
         }
   (insertRuntime managerState runtime >> MVar.putMVar startGate ())
     `onException` Async.cancel thread
@@ -136,9 +139,9 @@ runAction
 runAction managerState observeFailure entryInfo action =
   trySync action >>= \case
     Right () ->
-      finishEntry managerState entryInfo.id Completed
+      void (finishEntry managerState entryInfo.id Completed)
     Left err -> do
-      finishEntry managerState entryInfo.id (Failed (Text.pack (show err)))
+      void (finishEntry managerState entryInfo.id (Failed (Text.pack (show err))))
       observeFailure entryInfo.label err
 
 cancelIn
@@ -151,13 +154,28 @@ cancelIn managerState handleId = do
   case runtime of
     Nothing ->
       pure False
-    Just entry
-      | finished entry.info ->
-          pure False
-      | otherwise -> do
-          finishEntry managerState handleId Cancelled
-          Async.cancel entry.thread
-          pure True
+    Just entry -> do
+      delivered <- deliverCancellation managerState entry (toException Async.AsyncCancelled)
+      when delivered (void (Async.waitCatch entry.thread))
+      pure delivered
+
+deliverCancellation
+  :: (IOE :> es, Prim :> es, Concurrent :> es)
+  => ManagerState
+  -> EntryRuntime
+  -> SomeException
+  -> Eff es Bool
+deliverCancellation managerState entry err =
+  MVar.withMVar entry.cancelLock \_ -> mask_ do
+    finishEntry managerState entry.info.id Cancelled >>= \case
+      Nothing -> pure False
+      Just previous -> do
+        -- throwTo is interruptible even under mask; a failed delivery must not
+        -- prevent another caller from cancelling. Await outside the lock.
+        throwTo (Async.asyncThreadId entry.thread) err
+          `onException` atomicModifyIORef' managerState.entriesRef (\entries ->
+            (entries{runtimes = Map.adjust (\runtime -> runtime{info = previous}) previous.id entries.runtimes}, ()))
+        pure True
 
 awaitIn
   :: (IOE :> es, Prim :> es, Concurrent :> es)
@@ -248,21 +266,15 @@ finishEntry
   => ManagerState
   -> Id
   -> Status
-  -> Eff es ()
+  -> Eff es (Maybe Info)
 finishEntry managerState handleId status = do
   finishedAt <- liftIO getCurrentTime
   atomicModifyIORef' managerState.entriesRef \entries ->
-    let update runtime =
-          if finished runtime.info
-            then runtime
-            else
-              runtime
-                { info = runtime.info
-                    { status
-                    , finishedAt = Just finishedAt
-                    }
-                }
-    in (entries{runtimes = Map.adjust update handleId entries.runtimes}, ())
+    case Map.lookup handleId entries.runtimes of
+      Just runtime | not (finished runtime.info) ->
+        let updated = runtime{info = runtime.info{status, finishedAt = Just finishedAt}}
+        in (entries{runtimes = Map.insert handleId updated entries.runtimes}, Just runtime.info)
+      _ -> (entries, Nothing)
 
 retireEntry
   :: (IOE :> es, Prim :> es)
@@ -310,20 +322,13 @@ cancelAndAwaitAllWith
   -> Eff es ()
 cancelAndAwaitAllWith managerState err = do
   threads <- closeManager managerState err
-  -- Mark the whole set first so worker cleanup cannot initiate a second cancel.
-  for_ threads \(entryInfo, _) ->
-    unless (finished entryInfo) (finishEntry managerState entryInfo.id Cancelled)
-  -- cancelWith waits for cleanup, which may itself await another live worker.
-  Async.mapConcurrently_ cancelAndAwaitWith threads
-  where
-    cancelAndAwaitWith (entryInfo, thread) = do
-      unless (finished entryInfo) (Async.cancelWith thread err)
-      void (Async.waitCatch thread)
+  -- Cleanup can await another worker, so deliver to the live set concurrently.
+  Async.mapConcurrently_ (\entry -> do
+    void (deliverCancellation managerState entry err)
+    void (Async.waitCatch entry.thread)) threads
 
-closeManager :: Prim :> es => ManagerState -> SomeException -> Eff es [(Info, Async.Async ())]
+closeManager :: Prim :> es => ManagerState -> SomeException -> Eff es [EntryRuntime]
 closeManager managerState err =
   -- Registration must either precede this snapshot or fail before its gate opens.
   atomicModifyIORef' managerState.entriesRef \entries ->
-    ( entries{closingReason = Just err}
-    , map (\runtime -> (runtime.info, runtime.thread)) (Map.elems entries.runtimes)
-    )
+    (entries{closingReason = Just err}, Map.elems entries.runtimes)

@@ -281,17 +281,18 @@ serveAcceptedClient
   -> RpcServerCallbacks es
   -> WS.Connection
   -> Eff es ()
-serveAcceptedClient cfg rpcState callbacks conn = do
-  (clientId, client) <- State.registerClient rpcState
-  $(logDebug) [i|RPC client #{clientId} connected|]
-  (Concurrency.raceTasks_
+serveAcceptedClient cfg rpcState callbacks conn =
+  bracket (State.registerClient rpcState) unregister \(clientId, client) -> do
+    $(logDebug) [i|RPC client #{clientId} connected|]
+    Concurrency.raceTasks_
       [i|rpc.client.#{clientId}.writer|]
       (writeQueuedFrames client conn)
       [i|rpc.client.#{clientId}.reader|]
       (readRequestFrames cfg rpcState callbacks clientId client conn)
-    `catchSync` \err -> unless (gracefulClientClose err) $
-      $(logDebug) [i|RPC client #{clientId} disconnected: #{displayException err}|])
-    `finally` do
+      `catchSync` \err -> unless (gracefulClientClose err) $
+        $(logDebug) [i|RPC client #{clientId} disconnected: #{displayException err}|]
+  where
+    unregister (clientId, _) = do
       State.unregisterClient rpcState clientId
       $(logDebug) [i|RPC client #{clientId} unregistered|]
 

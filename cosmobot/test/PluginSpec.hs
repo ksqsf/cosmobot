@@ -8,11 +8,13 @@ import qualified Bot.Plugin.Manager as Manager
 import qualified Bot.Plugin.Sandbox as Sandbox
 import Bot.Plugin.Types
 import Bot.Prelude
+import qualified Control.Exception as Exception
 import qualified Data.Aeson as Aeson
 import qualified Data.IORef as IORef
 import qualified Data.List as List
 import qualified Data.Text as Text
 import qualified Data.Text.IO as TextIO
+import qualified Data.Text.Lazy.Builder as TextBuilder
 import qualified Effectful.Concurrent.Async as Async
 import qualified Effectful.FileSystem as FileSystem
 import qualified Effectful.Process as Process
@@ -36,6 +38,7 @@ main = defaultMain . localOption (NumThreads 1) $ testGroup "plugins"
   , testCase "route timeout continues normal routing" testRouteTimeout
   , testCase "optional crash is removed and required crash aborts" testFailurePolicy
   , testCase "transient startup retries and crash loop opens" testTransientRetry
+  , testCase "cancelled startup finalizes already published plugins" testCancelledStartup
   , testCase "successful initialization is finalized when manifest validation fails" testInvalidManifestFinalize
   , testCase "leader exit kills descendants that inherited protocol pipes" testLeaderExitCleanup
   , testCase "explicit transient process exit reloads a new generation" testTransientProcessRestart
@@ -140,6 +143,18 @@ testTransientRetry = do
     assertBool "crash-loop breaker did not open" $
       either (Text.isInfixOf "crash-loop breaker") (const False) failure
 
+testCancelledStartup :: Assertion
+testCancelledStartup = withFixture "cancel-startup" False \root finalizePath _ -> do
+  let scribe = mempty{scribePermitItem = \item -> do
+        when ("Loaded plugin fixture generation=1 version=1.2.3" == TextBuilder.toLazyText (unLogStr (_itemMessage item))) $
+          Exception.throwIO ThreadKilled
+        pure False}
+  result <- Exception.try @AsyncException $ runManagerWithLog
+    (registerScribe "cancellation-test" scribe defaultScribeSettings) root emptyCallbacks (pure ())
+  result @?= Left ThreadKilled
+  Directory.doesFileExist finalizePath >>= assertBool "published plugin was not shut down"
+  TextIO.readFile finalizePath >>= (@?= "finalize\n")
+
 testInvalidManifestFinalize :: Assertion
 testInvalidManifestFinalize = withFixture "malformed-manifest" False \root finalizePath _ -> do
   runManager root emptyCallbacks Plugin.statuses >>= (@?= [])
@@ -235,9 +250,18 @@ runManager
   -> Manager.HostCallbacks PluginTestBase
   -> Eff (Plugin.Plugin : PluginTestBase) a
   -> IO a
-runManager root hostCallbacks action =
+runManager = runManagerWithLog (pure ())
+
+runManagerWithLog
+  :: Eff PluginTestBase ()
+  -> FilePath
+  -> Manager.HostCallbacks PluginTestBase
+  -> Eff (Plugin.Plugin : PluginTestBase) a
+  -> IO a
+runManagerWithLog setupLog root hostCallbacks action =
   runEff $ runConcurrent $ runPrim $ runTimeout $ FileSystem.runFileSystem $ Process.runProcess $
-    startKatipE "plugin-spec" "test" $ runFailIO $
+    startKatipE "plugin-spec" "test" $ runFailIO do
+      setupLog
       Manager.runPluginManager root (takeDirectory root </> "media") hostCallbacks action
 
 withFixture

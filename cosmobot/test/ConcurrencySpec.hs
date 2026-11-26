@@ -26,6 +26,7 @@ main =
       [ testCase "normal manager exit cancels and awaits running tasks" testNormalExitCancelsAndAwaits
       , testCase "top exception is thrown into running tasks" testTopExceptionPropagates
       , testCase "cancel then await returns after task cleanup" testCancelThenAwait
+      , testCase "interrupted cancellation can be retried" testInterruptedCancel
       , testCase "withWorker cancels and awaits after inner failure" testWithWorkerFailureCleanup
       , testCase "withWorker preserves caller masking in worker and body" testWorkerMasking
       , testCase "awaitAny returns the first completion without cancelling others" testAwaitAny
@@ -151,6 +152,28 @@ testCancelThenAwait = do
       MVar.takeMVar cleaned
       pure cancelled
   result @?= Just True
+
+testInterruptedCancel :: Assertion
+testInterruptedCancel = for_ [False, True] \retryExplicitly -> do
+  result <- timeout 2_000_000 $ runManaged do
+    started <- MVar.newEmptyMVar
+    release <- MVar.newEmptyMVar
+    fallback <- MVar.newEmptyMVar
+    stopped <- MVar.newEmptyMVar
+    flip finally (MVar.putMVar fallback ()) do
+      retried <- runConcurrencyManager do
+        worker <- Concurrency.fork "masked worker" $
+          (uninterruptibleMask_ (MVar.putMVar started () >> MVar.takeMVar release) >> MVar.takeMVar fallback)
+            `finally` MVar.putMVar stopped ()
+        MVar.takeMVar started
+        let waitForDelivery canceller = liftIO (GHC.threadStatus (Async.asyncThreadId canceller)) >>= \case
+              GHC.ThreadBlocked GHC.BlockedOnException -> pure ()
+              _ -> threadDelay 1000 >> waitForDelivery canceller
+        (Async.withAsync (Concurrency.cancel worker.handleId) waitForDelivery)
+          `finally` MVar.putMVar release ()
+        if retryExplicitly then Just <$> Concurrency.cancel worker.handleId else pure Nothing
+      (retried,) <$> MVar.tryTakeMVar stopped
+  result @?= Just (if retryExplicitly then Just True else Nothing, Just ())
 
 testWithWorkerFailureCleanup :: Assertion
 testWithWorkerFailureCleanup = do
