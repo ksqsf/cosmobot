@@ -29,7 +29,8 @@ shutUpHandlers cfg = do
   where
     deleteMatch repeats message = do
       repeated <- case (message.eventKind, message.chatId) of
-        (IncomingMessageCreated, Just chatId) ->
+        -- Repeat moderation is for shared rooms; private chats never contribute.
+        (IncomingMessageCreated, Just chatId) | message.kind /= ChatPrivate ->
           IORef.atomicModifyIORef' repeats \states ->
             let key = (message.platform, chatId)
                 (next, remove) = stepRepeat message.text (Map.lookup key states)

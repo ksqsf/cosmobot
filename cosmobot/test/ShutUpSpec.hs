@@ -60,6 +60,14 @@ main =
       , testCase "missing chat identity does not contribute" $
           let a = messageWithText "a"
           in checkStream [a,a{chatId = Nothing},a,a,a] [4,5]
+      , testCase "private chats are exempt from repeat deletion" $
+          let a = (messageWithText "a"){kind = ChatPrivate}
+          in checkStream [a,a,a,a,(messageWithText "xa"){kind = ChatPrivate}] []
+      , testCase "private messages do not contribute to or reset group state" $
+          let a = messageWithText "a"
+              p = a{kind = ChatPrivate}
+              q = (messageWithText "b"){kind = ChatPrivate}
+          in checkStream [a,p,a,q,a,p] [5]
       , testCase "deletion events do not contribute or reset" $
           let a = messageWithText "a"
           in checkStream [a,a,a{eventKind = IncomingMessageDeleted},a,(messageWithText "b"){eventKind = IncomingMessageDeleted},a] [4,6]
@@ -129,7 +137,7 @@ messageWithText body =
     , replyQuote = Nothing
     , timestamp = Nothing
     , platform = PlatformTelegram
-    , kind = ChatPrivate
+    , kind = ChatGroup
     , chatId = Just "100"
     , chatAliases = []
     , chatDisplayName = Nothing
