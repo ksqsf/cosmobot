@@ -1,5 +1,6 @@
 dist-newstyle/
 dist-debian/
+dist-deploy/
 debian/.debhelper/
 debian/cosmobot/
 debian/cosmobot-dbgsym/

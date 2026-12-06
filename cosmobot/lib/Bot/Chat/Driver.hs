@@ -255,8 +255,8 @@ instance ChatDriver ChatDrivers where
     withMessageDriver drivers message \driver ->
       setMemberTitle driver message userId title
 
-  setRunTyping drivers message runId timeout =
-    withMessageDriver drivers message \driver -> setRunTyping driver message runId timeout
+  setRunTyping drivers message runId timeoutMillis =
+    withMessageDriver drivers message \driver -> setRunTyping driver message runId timeoutMillis
 
   setTyping drivers message timeoutMillis =
     withMessageDriver drivers message \driver ->

@@ -4,6 +4,7 @@ import Bot.Chat.Driver.Types (ChatDriverEffects)
 import qualified Bot.Chat.Driver.Types as Driver
 import qualified Bot.Effect.Chat as Chat
 import Bot.Core.Message
+import qualified Bot.Core.Message as Incoming (IncomingMessage (..))
 import Bot.Core.Route
 import Bot.Handler.ShutUp
 import Bot.Handler.ShutUp.Config
@@ -83,7 +84,7 @@ checkStream messages expected = do
       let later = continueOn anything \message _ ->
             liftIO $ IORef.modifyIORef' continued (<> [message.messageId])
       forM_ (zip [1 :: Int ..] messages) \(index, message) ->
-        runHandlers (handlers <> [later]) message{Bot.Core.Message.messageId = Just (fromString (show index))}
+        runHandlers (handlers <> [later]) message{Incoming.messageId = Just (fromString (show index))}
   IORef.readIORef deleted >>= (@?= map (fromString . show) expected)
   IORef.readIORef continued >>= (@?= [Just (fromString (show index)) | index <- [1..length messages], index `notElem` expected])
 

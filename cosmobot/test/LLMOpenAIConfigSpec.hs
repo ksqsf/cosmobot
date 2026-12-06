@@ -250,6 +250,15 @@ testNativeOptions = do
   assertParseFailureContains "thinking must be adaptive" (google <> "thinking = \"adaptive\"")
   assertParseFailureContains "requires api = anthropic" (google <> "anthropic_auth = \"bearer\"")
 
+  let interactions = Text.replace "anthropic" "gemini_interactions" native
+  interactionsCfg <- parseRuntimeConfig (interactions <> "reasoning_effort = \"high\"\n")
+  fmap (.api) interactionsCfg.chatProvider @?= Just "gemini_interactions"
+  fmap (.reasoningEffort) interactionsCfg.chatProvider @?= Just "high"
+  assertParseFailureContains "thinking must be adaptive" (interactions <> "thinking = \"adaptive\"")
+  assertParseFailureContains "requires api = anthropic" (interactions <> "anthropic_auth = \"bearer\"")
+  assertBool "Gemini Interactions requires explicit endpoint and model"
+    (isLeft (parseRuntimeConfigEither "[chat_provider.x]\napi = \"gemini_interactions\""))
+
   let responses = Text.replace "anthropic" "responses" native
   responsesCfg <- parseRuntimeConfig (responses <> "reasoning_effort = \"\"\nmax_tokens = 2048")
   case responsesCfg.chatProvider of

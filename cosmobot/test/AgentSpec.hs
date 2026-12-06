@@ -69,6 +69,8 @@ import qualified Bot.LLM.Config as LLMConfig
 import qualified Bot.LLM as LLMInterpreter
 import qualified Bot.LLM.OpenAI as LLMTransport
 import qualified Bot.LLM.Provider as LLMProvider
+import qualified Bot.LLM.Provider as ImageConfig (ImageProviderConfig (..))
+import qualified Bot.LLM.Provider as AudioConfig (AudioProviderConfig (..))
 import qualified Bot.LLM.Test as LLMTest
 import qualified Bot.Effect.Memory as Memory
 import qualified Bot.Effect.Resource as ResourceEffect
@@ -4495,7 +4497,7 @@ testLLMGifTransport :: IO ()
 testLLMGifTransport =
   withSQLiteTempPath "gif-transport" \dbPath ->
     withTempDir "gif-transport-media" \dir ->
-      Exception.bracket (HTTP.newManager HTTP.defaultManagerSettings) HTTP.closeManager $ \manager -> do
+      HTTP.newManager HTTP.defaultManagerSettings >>= \manager -> do
       let provider = imageStreamTestConfig
             { LLMProvider.apiKey = Just "test-key"
             , LLMProvider.canGenerate = True
@@ -4670,14 +4672,14 @@ testLLMLogJsonTruncatesBase64ImagePayloads = do
 imageStreamTestConfig :: LLMConfig.ImageProviderConfig
 imageStreamTestConfig =
   LLMConfig.defaultImageProviderConfig
-    { LLMConfig.outputFormat = Just "webp"
+    { ImageConfig.outputFormat = Just "webp"
     }
 
 audioSpeechTestConfig :: LLMConfig.AudioProviderConfig
 audioSpeechTestConfig =
   LLMConfig.defaultAudioProviderConfig
-    { LLMConfig.speed = Just 1.25
-    , LLMConfig.instructions = Just "speak warmly"
+    { AudioConfig.speed = Just 1.25
+    , AudioConfig.instructions = Just "speak warmly"
     }
 
 testLLMStreamingEffectPreservesYieldedChunks :: IO ()

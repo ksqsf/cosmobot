@@ -7,11 +7,11 @@ native-provider configurations with `api = "chat_completions"`.
 
 | Setting | Meaning |
 | --- | --- |
-| `api` | `chat_completions` for Chat Completions, `responses` for OpenAI Responses, `anthropic` for native Messages, `gemini` for native GenerateContent |
+| `api` | `chat_completions` for Chat Completions, `responses` for OpenAI Responses, `anthropic` for native Messages, `gemini` for native GenerateContent, `gemini_interactions` for the Gemini Interactions API |
 | `base_url` | API root including its version, without the method path |
 | `model` | Model identifier accepted by the selected endpoint |
 | `api_key` | Credential; configuration inspection exposes only configured/unset |
-| `reasoning_effort` | Chat Completions `reasoning_effort`, Responses `reasoning.effort`, Anthropic `output_config.effort`, or Gemini `generationConfig.thinkingConfig.thinkingLevel`; empty omits native effort |
+| `reasoning_effort` | Chat Completions `reasoning_effort`, Responses `reasoning.effort`, Anthropic `output_config.effort`, Gemini `generationConfig.thinkingConfig.thinkingLevel`, or Interactions `generation_config.thinking_level`; empty omits native effort |
 | `thinking` | Optional `adaptive`, for Anthropic only; omitted uses the model default |
 | `anthropic_auth` | `api_key` (default) sends `x-api-key`; `bearer` sends `Authorization: Bearer` |
 | `max_tokens` | Positive native output limit, default `16384`; unused by Chat Completions |
@@ -111,6 +111,33 @@ are also accepted. Inline requests are limited to 20 MB; use Files API URIs for
 larger inputs. Vertex AI authentication, server-side tools, audio/video input,
 and generated media are outside this chat transport.
 
+## Gemini Interactions
+
+Select `llm.chat = "gemini_interactions"` and supply a Google Gemini key in the
+example's `[llm.chat_provider.gemini_interactions]` table. With
+`base_url = "https://generativelanguage.googleapis.com/v1beta"` the transport
+posts to `/interactions?alt=sse` with `x-goog-api-key`, `stream = true`, and
+`store = false`. `reasoning_effort` maps to `generation_config.thinking_level`
+(`minimal`, `low`, `medium`, `high`, …; empty uses the model default) and
+`max_tokens` to `generation_config.max_output_tokens`. System and developer
+messages are joined into `system_instruction`.
+
+Requests are stateless: the local transcript is replayed as `Step`s
+(`user_input`, `model_output`, `function_call`, `function_result`) without
+`previous_interaction_id`. Model-generated steps, including signed `thought`
+steps, are stored verbatim as provider state and replayed exactly as received.
+Function results reference the native `call_id`, so result order does not matter.
+
+Streamed steps are reassembled from `step.start`/`step.delta`/`step.stop` by
+index: text deltas are yielded immediately, `arguments_delta` fragments are
+joined and parsed at `step.stop`. Only `interaction.completed` with status
+`completed` or `requires_action` releases tool calls; failed, cancelled,
+incomplete, truncated, interleaved-after-stop, and malformed streams fail
+before tools execute. A completion snapshot's `steps` are used only when no
+steps were streamed. Image handling and the 20 MB inline limit match `gemini`.
+Server-side tools (search, code execution, URL context, MCP), background
+interactions, agents, and generated media are not enabled.
+
 ## Implementation
 
 `cosmocore` owns the provider-neutral `Bot.Effect.LLM` interface and provider
@@ -118,7 +145,7 @@ dispatch in `Bot.LLM.Transport`. `cosmobot`'s `Bot.LLM` owns media resolution
 and result normalization. Runtime settings live in `Bot.LLM.Provider`; TOML
 parsing and schema metadata stay in `Bot.LLM.Config`. Retry policy
 and HTTP/SSE lifecycle live in `Bot.LLM.Retry` and
-`Bot.LLM.Stream`. `Bot.LLM.OpenAI`, `Bot.LLM.Responses`, `Bot.LLM.Anthropic`, and `Bot.LLM.Gemini` own their respective
+`Bot.LLM.Stream`. `Bot.LLM.OpenAI`, `Bot.LLM.Responses`, `Bot.LLM.Anthropic`, `Bot.LLM.Gemini`, and `Bot.LLM.GeminiInteractions` own their respective
 wire formats. Provider transcript state is excluded from Chat Completions requests/logs and summary
 prompts.
 
@@ -129,4 +156,5 @@ References: [OpenAI Responses streaming](https://developers.openai.com/api/docs/
 [Anthropic thinking](https://platform.claude.com/docs/en/build-with-claude/thinking),
 [Gemini GenerateContent](https://ai.google.dev/api/generate-content),
 [Gemini thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures),
+[Gemini Interactions](https://aistudio.google.com/api-reference/interactions-api),
 and [OpenRouter Messages](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages).

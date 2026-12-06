@@ -49,7 +49,7 @@ const snapshot = {
       { path: ['llm'], label: 'General', group: group(['llm'], 'LLM'), optional: false, present: true, repeatable: false, options: [textOption(['llm', 'chat'], 'Chat provider', 'openrouter')] },
       { path: ['llm', 'chat_provider', 'openrouter'], label: 'openrouter', group: group(['llm'], 'LLM'), optional: false, present: true, repeatable: true, options: [
         textOption(['llm', 'chat_provider', 'openrouter', 'model'], 'Model', 'openai/gpt-5'),
-        { ...textOption(['llm', 'chat_provider', 'openrouter', 'api'], 'API', 'chat_completions'), type: { kind: 'enum', values: ['chat_completions', 'responses', 'anthropic', 'gemini'] } },
+        { ...textOption(['llm', 'chat_provider', 'openrouter', 'api'], 'API', 'chat_completions'), type: { kind: 'enum', values: ['chat_completions', 'responses', 'anthropic', 'gemini', 'gemini_interactions'] } },
         { ...textOption(['llm', 'chat_provider', 'openrouter', 'thinking'], 'Thinking', ''), type: { kind: 'enum', values: ['adaptive'] }, default: null, source: { present: false, value: null }, effective: null },
         { ...textOption(['llm', 'chat_provider', 'openrouter', 'max_tokens'], 'Max tokens', ''), type: { kind: 'integer' }, default: 16384, source: { present: false, value: null }, effective: 16384 },
       ] },
@@ -279,7 +279,7 @@ test('native provider options use enum and integer schema controls', async ({ pa
   ])
 })
 
-for (const api of ['gemini', 'responses']) {
+for (const api of ['gemini', 'gemini_interactions', 'responses']) {
   test(`${api} protocol is selectable through schema controls`, async ({ page, isMobile }) => {
     test.skip(isMobile, 'interaction coverage runs once in the desktop project')
     const rpc = await installConfigRpc(page)

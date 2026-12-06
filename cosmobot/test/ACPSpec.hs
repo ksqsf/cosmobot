@@ -853,7 +853,7 @@ testCancelledConnectionLog = do
         pure False}
   result <- timeout 5_000_000 $ runAcpStorage do
     registerScribe "cancellation-test" scribe defaultScribeSettings
-    state <- ACPState.newAcpState
+    acpState <- ACPState.newAcpState
     threads <- ThreadStore.newThreadStore
     bracket (liftIO (WS.makeListenSocket "127.0.0.1" 0)) (liftIO . Socket.close) \listener -> do
       port <- fromIntegral <$> liftIO (Socket.socketPort listener)
@@ -863,7 +863,7 @@ testCancelledConnectionLog = do
       Async.withAsync client \_ ->
         bracket (fst <$> liftIO (Socket.accept listener)) (liftIO . Socket.close) \sock -> do
           pending <- liftIO (WS.makePendingConnection sock WS.defaultConnectionOptions)
-          try @AsyncException (ACPServer.acpServerApp cfg threads state pending)
+          try @AsyncException (ACPServer.acpServerApp cfg threads acpState pending)
   result @?= Just (Left ThreadKilled)
   IORef.readIORef unregistered >>= assertBool "connection cleanup did not run"
 

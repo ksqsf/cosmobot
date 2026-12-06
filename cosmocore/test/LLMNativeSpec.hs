@@ -11,6 +11,7 @@ import qualified Streaming.Prelude as S
 import qualified Prelude
 import qualified Bot.LLM.Anthropic as Anthropic
 import qualified Bot.LLM.Gemini as Gemini
+import qualified Bot.LLM.GeminiInteractions as Interactions
 import qualified Bot.LLM.Responses as Responses
 import qualified Bot.LLM.Provider as Config
 import qualified Bot.LLM.Provider as ChatConfig (ChatProviderConfig (..))
@@ -26,11 +27,11 @@ main :: IO ()
 main = defaultMain $ testGroup "native LLM"
   [ testGroup "Image input validation"
       [ testCase name (testImageInputs build)
-      | (name, build) <- [("anthropic", Anthropic.requestPayload provider []), ("gemini", Gemini.requestPayload gemini []), ("responses", Responses.requestPayload responses [])]
+      | (name, build) <- [("anthropic", Anthropic.requestPayload provider []), ("gemini", Gemini.requestPayload gemini []), ("gemini_interactions", Interactions.requestPayload interactions []), ("responses", Responses.requestPayload responses [])]
       ]
   , testGroup "Synthetic image input"
       [ testCase name (testSyntheticImages (toText name) build)
-      | (name, build) <- [("anthropic", Anthropic.requestPayload provider []), ("gemini", Gemini.requestPayload gemini []), ("responses", Responses.requestPayload responses [])]
+      | (name, build) <- [("anthropic", Anthropic.requestPayload provider []), ("gemini", Gemini.requestPayload gemini []), ("gemini_interactions", Interactions.requestPayload interactions []), ("responses", Responses.requestPayload responses [])]
       ]
   , testCase "Responses request format and authentication" testResponsesRequest
   , testCase "Responses reasoning, phase and parallel call ids survive persistence" testResponsesTools
@@ -41,6 +42,12 @@ main = defaultMain $ testGroup "native LLM"
   , testCase "Gemini signatures, parallel same-name calls and missing ids" testGeminiTools
   , testCase "Gemini text, hidden thoughts and cumulative usage" testGeminiText
   , testCase "Gemini rejects incomplete, blocked and malformed responses" testGeminiErrors
+  , testCase "Gemini Interactions request format" testInteractionsRequest
+  , testCase "Gemini Interactions thoughts, streamed calls and persistence" testInteractionsTools
+  , testCase "Gemini Interactions text deltas, snapshots and usage" testInteractionsText
+  , testCase "Gemini Interactions arbitrary argument splits" testInteractionsSplits
+  , testCase "Gemini Interactions rejects incomplete and malformed streams" testInteractionsErrors
+  , testCase "Gemini Interactions HTTP/SSE integration" testInteractionsHTTP
   , testCase "Anthropic HTTP/SSE integration" testHTTP
   , testCase "Anthropic request uses native fields and auth" testRequest
   , testCase "Anthropic signed thinking and parallel tools survive transcript persistence" testToolRoundTrip
@@ -534,8 +541,257 @@ testSyntheticImages protocol build = do
         encoded part = case protocol of
           "anthropic" -> field "data" (field "source" part)
           "gemini" -> field "data" (field "inlineData" part)
+          "gemini_interactions" -> field "data" part
           _ -> field "image_url" part
-    field "role" lastTurn @?= A.String "user"
+    if protocol == "gemini_interactions"
+      then field "type" lastTurn @?= A.String "user_input"
+      else field "role" lastTurn @?= A.String "user"
     map encoded images @?= map (A.String . if protocol == "responses" then id else T.drop 22) urls
     assertBool "no empty text block" (all (\part -> field "text" part /= A.String "") content)
   assertBool "synthetic invalid image rejected" (isLeft (build (history <> [syntheticWithImages "" ["data:image/png;base64,"]])))
+
+interactions :: Config.ChatProviderConfig
+interactions = Config.defaultChatProviderConfig
+  { ChatConfig.api = "gemini_interactions"
+  , ChatConfig.baseUrl = "https://generativelanguage.googleapis.com/v1beta/"
+  , ChatConfig.model = "models/gemini-3.8-flash"
+  , ChatConfig.reasoningEffort = "low"
+  }
+
+ev :: Text -> [(A.Key, A.Value)] -> A.Value
+ev kind fields = A.object (("event_type" A..= kind) : fields)
+
+created, completed :: A.Value
+created = ev "interaction.created" ["interaction" A..= json "{\"id\":\"int-1\",\"status\":\"in_progress\"}"]
+completed = completedWith "completed" Nothing
+
+completedWith :: Text -> Maybe [A.Value] -> A.Value
+completedWith status steps = ev "interaction.completed" ["interaction" A..= A.object (
+  [ "id" A..= A.String "int-1", "status" A..= status
+  , "usage" A..= json "{\"total_input_tokens\":7,\"total_cached_tokens\":3,\"total_output_tokens\":2,\"total_thought_tokens\":5,\"total_tool_use_tokens\":1,\"total_tokens\":15}"
+  ] <> ["steps" A..= s | s <- maybeToList steps])]
+
+stepStart :: Int -> A.Value -> A.Value
+stepStart index s = ev "step.start" ["index" A..= index, "step" A..= s]
+
+stepDelta :: Int -> A.Value -> A.Value
+stepDelta index d = ev "step.delta" ["index" A..= index, "delta" A..= d]
+
+stepStop :: Int -> A.Value
+stepStop index = ev "step.stop" ["index" A..= index]
+
+textDelta :: Int -> Text -> A.Value
+textDelta index t = stepDelta index (A.object ["type" A..= A.String "text", "text" A..= t])
+
+thoughtSteps :: Int -> [A.Value]
+thoughtSteps index =
+  [ stepStart index (json "{\"type\":\"thought\"}")
+  , stepDelta index (json "{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"private\"}}")
+  , stepDelta index (json "{\"type\":\"thought_signature\",\"signature\":\"signed\"}")
+  , stepStop index
+  ]
+
+callSteps :: Int -> Text -> [Text] -> [A.Value]
+callSteps index callId fragments =
+  [stepStart index (A.object ["type" A..= A.String "function_call", "id" A..= callId, "name" A..= A.String "weather"])]
+  <> map (\f -> stepDelta index (A.object ["type" A..= A.String "arguments_delta", "arguments" A..= f])) fragments
+  <> [stepStop index]
+
+testInteractionsRequest :: Assertion
+testInteractionsRequest = do
+  let schema = json "{\"type\":\"object\",\"properties\":{}}"
+      history = [systemText "system", ChatMessage "developer" (Just (TextContent "developer")) [] Nothing Nothing,
+        userWithImages "hi" ["data:image/png;base64,YQ==", "https://generativelanguage.googleapis.com/v1beta/files/abc"], assistantText "earlier"]
+  body <- right $ Interactions.requestPayload interactions [FunctionTool "weather" "Weather" schema] history
+  field "model" body @?= A.String "gemini-3.8-flash"
+  field "stream" body @?= A.Bool True
+  field "store" body @?= A.Bool False
+  field "system_instruction" body @?= A.String "system\n\ndeveloper"
+  field "generation_config" body @?= json "{\"max_output_tokens\":16384,\"thinking_level\":\"low\"}"
+  field "previous_interaction_id" body @?= A.Null
+  field "tools" body @?= A.toJSON [json "{\"type\":\"function\",\"name\":\"weather\",\"description\":\"Weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}"]
+  field "input" body @?= A.toJSON
+    [ json "{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"data\":\"YQ==\",\"mime_type\":\"image/png\"},{\"type\":\"image\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\"}]}"
+    , json "{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"earlier\"}]}"
+    ]
+  request <- Interactions.httpRequest interactions "test-secret" body
+  HTTP.path request @?= "/v1beta/interactions"
+  HTTP.queryString request @?= "?alt=sse"
+  Prelude.lookup "x-goog-api-key" (HTTP.requestHeaders request) @?= Just "test-secret"
+  Prelude.lookup "Authorization" (HTTP.requestHeaders request) @?= Nothing
+  HTTP.redirectCount request @?= 0
+  omitted <- right (Interactions.requestPayload interactions{ChatConfig.reasoningEffort = ""} [] [userText "hi"])
+  field "generation_config" omitted @?= json "{\"max_output_tokens\":16384}"
+  field "system_instruction" omitted @?= A.Null
+  field "tools" omitted @?= A.Null
+  assertBool "orphan tool result fails" (isLeft (Interactions.requestPayload interactions [] [toolResult (ToolCall "orphan" "f" "{}") "x"]))
+  assertBool "missing tool call id fails" (isLeft (Interactions.requestPayload interactions [] [ChatMessage "tool" Nothing [] Nothing Nothing]))
+  assertBool "HTTP images must be resolved first" (isLeft (Interactions.requestPayload interactions [] [userWithImages "x" ["https://example.org/a.png"]]))
+
+testInteractionsTools :: Assertion
+testInteractionsTools = do
+  -- One call streams argument fragments; the other carries complete arguments at step.start.
+  let whole = stepStart 2 (json "{\"type\":\"function_call\",\"id\":\"b\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}")
+      events = [created] <> thoughtSteps 0 <> callSteps 1 "a" ["{\"city\":", "\"東京\"}"] <> [whole, stepStop 2, completedWith "requires_action" Nothing]
+  (output, answer) <- right (Interactions.streamFromPayloads events)
+  output @?= []
+  chatAnswerToolCalls answer @?= [ToolCall "a" "weather" "{\"city\":\"東京\"}", ToolCall "b" "weather" "{\"city\":\"Paris\"}"]
+  let thought = json "{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"private\"}],\"signature\":\"signed\"}"
+      callA = json "{\"type\":\"function_call\",\"id\":\"a\",\"name\":\"weather\",\"arguments\":{\"city\":\"東京\"}}"
+      callB = json "{\"type\":\"function_call\",\"id\":\"b\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}"
+  fmap (.blocks) answer.providerState @?= Just [thought, callA, callB]
+  persisted <- right (A.eitherDecode (A.encode (assistantAnswer answer)) :: Either String ChatMessage)
+  assertBool "opaque state Show is redacted" (not ("signed" `T.isInfixOf` show persisted))
+  -- Results arrive out of order; each is matched by call_id, not position.
+  let results = map (\c -> toolResult c (if c.id == "a" then "sunny" else "rain")) (reverse (chatAnswerToolCalls answer))
+  body <- right $ Interactions.requestPayload interactions [] ([userText "weather", persisted] <> results)
+  drop 1 (array (field "input" body)) @?=
+    [ thought, callA, callB
+    , json "{\"type\":\"function_result\",\"call_id\":\"b\",\"name\":\"weather\",\"result\":\"rain\"}"
+    , json "{\"type\":\"function_result\",\"call_id\":\"a\",\"name\":\"weather\",\"result\":\"sunny\"}"
+    ]
+  -- A later turn must keep the earlier signed thought unchanged.
+  (_, next) <- right $ Interactions.streamFromPayloads ([created] <> callSteps 0 "c" ["{}"] <> [completed])
+  body2 <- right $ Interactions.requestPayload interactions [] $
+    [userText "weather", persisted] <> results <> [assistantAnswer next] <> map (\c -> toolResult c "done") (chatAnswerToolCalls next)
+  take 2 (drop 1 (array (field "input" body2))) @?= [thought, callA]
+  -- Imported history builds function_call steps without borrowing another provider's state.
+  let imported = ChatMessage "assistant" (Just (TextContent "Checking")) [ToolCall "old" "weather" "{\"x\":1}"] Nothing
+        (Just (ProviderState "gemini" [A.String "must-not-leak"]))
+  importedBody <- right (Interactions.requestPayload interactions [] [userText "hi", imported, toolResult (ToolCall "old" "weather" "{}") "ok"])
+  drop 1 (array (field "input" importedBody)) @?=
+    [ json "{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Checking\"}]}"
+    , json "{\"type\":\"function_call\",\"id\":\"old\",\"name\":\"weather\",\"arguments\":{\"x\":1}}"
+    , json "{\"type\":\"function_result\",\"call_id\":\"old\",\"name\":\"weather\",\"result\":\"ok\"}"
+    ]
+  -- Provider state and transcript calls must agree on count and identity.
+  let tampered calls = ChatMessage "assistant" Nothing calls Nothing answer.providerState
+  for_ [ [ToolCall "a" "weather" "{}"]
+       , [ToolCall "a" "weather" "{}", ToolCall "x" "weather" "{}"]
+       , [ToolCall "a" "weather" "{}", ToolCall "b" "other" "{}"]
+       ] $ \calls -> assertBool "state mismatch fails" (isLeft (Interactions.requestPayload interactions [] [tampered calls]))
+  assertBool "non-object historical arguments fail"
+    (isLeft (Interactions.requestPayload interactions [] [ChatMessage "assistant" Nothing [ToolCall "a" "f" "[]"] Nothing Nothing]))
+
+testInteractionsText :: Assertion
+testInteractionsText = do
+  let txt = "Hello 東京!"
+  for_ [0 .. T.length txt] $ \n -> do
+    (chunks, answer) <- right $ Interactions.streamFromPayloads $
+      [created] <> thoughtSteps 0 <>
+      [stepStart 1 (json "{\"type\":\"model_output\"}"), textDelta 1 (T.take n txt), textDelta 1 (T.drop n txt), stepStop 1, completed]
+    T.concat chunks @?= txt
+    assertBool "no empty chunks" (all (not . T.null) chunks)
+    chatAnswerContent answer @?= txt
+    chatAnswerToolCalls answer @?= []
+    chatAnswerTokenUsage answer @?= Just (TokenUsage 8 7 15 (Just 3))
+    fmap (drop 1 . (.blocks)) answer.providerState @?=
+      Just [A.object ["type" A..= A.String "model_output", "content" A..= [A.object ["type" A..= A.String "text", "text" A..= txt]]]]
+  -- Text present at step.start is emitted once and extended by later deltas.
+  (chunks, answer) <- right $ Interactions.streamFromPayloads
+    [stepStart 0 (json "{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}"), textDelta 0 " there", stepStop 0, completed]
+  chunks @?= ["Hi", " there"]
+  chatAnswerContent answer @?= "Hi there"
+  -- A completion snapshot is used only when no steps were streamed.
+  (snapshot, snapAnswer) <- right $ Interactions.streamFromPayloads
+    [ev "keepalive" [], created, completedWith "completed" (Just [json "{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"snapshot\"}]}"])]
+  snapshot @?= ["snapshot"]
+  chatAnswerContent snapAnswer @?= "snapshot"
+  -- Status updates and delta totals supply usage when the completed event has none.
+  (_, fallback) <- right $ Interactions.streamFromPayloads
+    [ stepStart 0 (json "{\"type\":\"model_output\"}")
+    , ev "step.delta" ["index" A..= (0 :: Int), "delta" A..= json "{\"type\":\"text\",\"text\":\"x\"}", "total_usage" A..= json "{\"total_input_tokens\":1,\"total_output_tokens\":1}"]
+    , stepStop 0
+    , ev "interaction.completed" ["interaction" A..= json "{\"id\":\"int-1\",\"status\":\"completed\"}"]
+    ]
+  chatAnswerTokenUsage fallback @?= Just (TokenUsage 1 1 2 Nothing)
+
+testInteractionsSplits :: Assertion
+testInteractionsSplits = do
+  let input = "{\"city\":\"東京\",\"days\":2}"
+  for_ [0 .. T.length input] $ \n -> for_ [0 .. n] $ \m -> do
+    (_, answer) <- right $ Interactions.streamFromPayloads
+      (callSteps 0 "call" [T.take m input, T.take (n - m) (T.drop m input), T.drop n input] <> [completed])
+    case chatAnswerToolCalls answer of
+      [call] -> A.eitherDecodeStrict' (encodeUtf8 call.arguments) @?= Right (json "{\"city\":\"東京\",\"days\":2}")
+      _ -> assertFailure "expected one call"
+
+testInteractionsErrors :: Assertion
+testInteractionsErrors = do
+  let valid = [created] <> callSteps 0 "a" ["{}"] <> [completed]
+  for_ [0 .. length valid - 1] $ \n ->
+    assertBool "every incomplete prefix fails" (isLeft (Interactions.streamFromPayloads (take n valid)))
+  let output = stepStart 0 (json "{\"type\":\"model_output\"}")
+  for_ [ [created, ev "interaction.status_update" ["status" A..= A.String "failed"]]
+       , [created, completedWith "failed" Nothing]
+       , [created, completedWith "incomplete" Nothing]
+       , [created, completedWith "cancelled" Nothing]
+       , [created, completedWith "in_progress" Nothing]
+       , [created, ev "error" ["error" A..= json "{\"code\":\"resource_exhausted\",\"message\":\"quota\"}"]]
+       , [created, created, completed]
+       , [created, ev "interaction.completed" ["interaction" A..= json "{\"id\":\"other\",\"status\":\"completed\"}"]]
+       , valid <> [completed]
+       , valid <> [output]
+       , [created, output, completed]
+       , [created, output, stepStop 0, stepStop 0, completed]
+       , [created, output, output, stepStop 0, completed]
+       , [created, textDelta 0 "orphan", completed]
+       , [created, output, stepStop 0, textDelta 0 "late", completed]
+       , [created, stepStart 0 (json "{\"type\":\"google_search_call\"}"), stepStop 0, completed]
+       , [created, output, stepDelta 0 (json "{\"type\":\"image\",\"data\":\"YQ==\"}"), stepStop 0, completed]
+       , [created, output, stepDelta 0 (json "{\"type\":\"arguments_delta\",\"arguments\":\"{}\"}"), stepStop 0, completed]
+       , [created] <> callSteps 0 "a" [] <> [textDelta 0 "x", completed]
+       , [created] <> callSteps 0 "a" ["{\"x\":"] <> [completed]
+       , [created] <> callSteps 0 "a" ["[]"] <> [completed]
+       , [created] <> callSteps 0 "" ["{}"] <> [completed]
+       , [created] <> callSteps 0 "a" ["{}"] <> callSteps 1 "a" ["{}"] <> [completed]
+       , [created, stepStart 0 (json "{\"type\":\"function_call\",\"id\":\"a\"}"), stepStop 0, completed]
+       , [created, completedWith "completed" (Just [json "{\"type\":\"user_input\",\"content\":[]}"])]
+       , [created, completedWith "completed" (Just [json "{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"YQ==\"}]}"])]
+       , [ev "step.start" ["step" A..= json "{\"type\":\"model_output\"}"], completed]
+       ] $ \events -> assertBool ("malformed stream fails before tools execute: " <> show (A.encode events))
+             (isLeft (Interactions.streamFromPayloads events))
+
+testInteractionsHTTP :: Assertion
+testInteractionsHTTP = do
+  captured <- IORef.newIORef Nothing
+  imageHeaders <- IORef.newIORef []
+  let events = [created, stepStart 0 (json "{\"type\":\"model_output\"}"), textDelta 0 "hello", stepStop 0] <> callSteps 1 "call" ["{}"] <> [completed]
+      wire = foldMap (\v -> "event: ignored\r\ndata: " <> A.encode v <> "\r\n\r\n") events
+      app req respond
+        | Wai.pathInfo req == ["image"] = do
+            IORef.writeIORef imageHeaders (Wai.requestHeaders req)
+            respond (Wai.responseLBS Status.status200 [] "\137PNG\r\n\26\nimage")
+        | otherwise = do
+            body <- Wai.strictRequestBody req
+            IORef.writeIORef captured (Just (Wai.pathInfo req, Wai.queryString req, Wai.requestHeaders req, body))
+            respond (Wai.responseLBS Status.status200 [("Content-Type", "text/event-stream")] wire)
+  Warp.testWithApplication (pure app) $ \port -> do
+    let root = "http://127.0.0.1:" <> show port
+        cfg = interactions{ChatConfig.baseUrl = root <> "/v1beta", ChatConfig.apiKey = Just "test-key"}
+    (output S.:> answer) <- runEff $ Resource.runResource $ HTTPInterpreter.runHTTP $
+      S.toList (Interactions.askStreaming cfg [] [systemText "system", userText "hi", syntheticWithImages "" [root <> "/image", imageA]])
+    output @?= ["hello"]
+    chatAnswerContent answer @?= "hello"
+    chatAnswerToolCalls answer @?= [ToolCall "call" "weather" "{}"]
+    IORef.readIORef captured >>= \case
+      Just (path, query, headers, body) -> do
+        path @?= ["v1beta", "interactions"]
+        query @?= [("alt", Just "sse")]
+        Prelude.lookup "x-goog-api-key" headers @?= Just "test-key"
+        decoded <- right (A.eitherDecode body)
+        field "model" decoded @?= A.String "gemini-3.8-flash"
+        let input = array (field "input" decoded)
+            images = array (field "content" (input Prelude.!! 1))
+        map (field "type") input @?= [A.String "user_input", A.String "user_input"]
+        map (field "mime_type") images @?= [A.String "image/png", A.String "image/png"]
+        map (field "data") images @?= [A.String "iVBORw0KGgppbWFnZQ==", A.String (T.drop 22 imageA)]
+      Nothing -> assertFailure "request was not received"
+  headers <- IORef.readIORef imageHeaders
+  Prelude.lookup "x-goog-api-key" headers @?= Nothing
+  let incomplete _ respond = respond (Wai.responseLBS Status.status200 [("Content-Type", "text/event-stream")]
+        (foldMap (\v -> "data: " <> A.encode v <> "\n\n") ([created] <> callSteps 0 "a" ["{}"])))
+  Warp.testWithApplication (pure incomplete) $ \port -> do
+    result <- runEff $ Resource.runResource $ HTTPInterpreter.runHTTP $ trySync $
+      S.toList (Interactions.askStreaming interactions{ChatConfig.baseUrl = "http://127.0.0.1:" <> show port, ChatConfig.apiKey = Just "key"} [] [userText "hi"])
+    assertBool "HTTP EOF cannot release a tool turn" (isLeft result)

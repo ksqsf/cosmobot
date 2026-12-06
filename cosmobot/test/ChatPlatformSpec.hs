@@ -61,7 +61,7 @@ testQqSendTimeout = do
 
 testRoomTyping :: Assertion
 testRoomTyping = do
-  for_ [("a", "b"), ("b", "a")] \(first, lastRun) -> do
+  for_ [("a", "b"), ("b", "a")] \(firstRun, lastRun) -> do
     events <- IORef.newIORef []
     runEff . runConcurrent $ do
       rooms <- STM.atomically (STM.newTVar Map.empty)
@@ -71,12 +71,12 @@ testRoomTyping = do
       update "room" "b" (Just 30)
       update "room" "a" (Just 30)
       update "other" "a" (Just 30)
-      update "room" first Nothing
+      update "room" firstRun Nothing
       update "other" "a" Nothing
       update "room" lastRun Nothing
-      update "room" first Nothing
-      empty <- STM.atomically (Map.null <$> STM.readTVar rooms)
-      liftIO $ assertBool "finished rooms released" empty
+      update "room" firstRun Nothing
+      released <- STM.atomically (Map.null <$> STM.readTVar rooms)
+      liftIO $ assertBool "finished rooms released" released
     IORef.readIORef events >>= (@?= [("room",30), ("room",30), ("room",30), ("other",30), ("other",0), ("room",0)])
   Aeson.toJSON (MatrixProtocol.SetTypingRequest 0) @?= Aeson.object ["typing" Aeson..= False]
 
@@ -840,8 +840,8 @@ testTelegramPollingRetryMasking = do
   result <- Timeout.timeout 2_000_000 $ runEff $ runConcurrent $ startKatipE "telegram-test" "test" $
     interpret @HTTP.HTTP (\_ -> \case
       HTTP.RunReqWithConfig _ _ -> do
-        state <- liftIO Exception.getMaskingState
-        count <- liftIO $ IORef.atomicModifyIORef' attempts (\states -> (state : states, length states + 1))
+        maskingState <- liftIO Exception.getMaskingState
+        count <- liftIO $ IORef.atomicModifyIORef' attempts (\states -> (maskingState : states, length states + 1))
         if count <= 3 then throwIO limited else throwIO ThreadKilled
       _ -> throwIO (Exception.ErrorCall "unexpected HTTP operation")) $
         try @Exception.AsyncException (TelegramProtocol.getUpdatesRetrying pollingDriver 0)

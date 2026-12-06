@@ -44,6 +44,7 @@ library
         Bot.HTTP
         Bot.LLM.Anthropic
         Bot.LLM.Gemini
+        Bot.LLM.GeminiInteractions
         Bot.LLM.ImageInput
         Bot.LLM.OpenAI
         Bot.LLM.Provider

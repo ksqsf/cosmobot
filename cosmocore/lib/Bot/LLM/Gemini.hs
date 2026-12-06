@@ -3,6 +3,9 @@ module Bot.LLM.Gemini
   , requestPayload
   , httpRequest
   , streamFromPayloads
+  , resolveImages
+  , isGeminiFile
+  , maxRequestBytes
   ) where
 
 import Bot.Prelude hiding (state)

@@ -1018,7 +1018,7 @@ testLLMTimeoutBounds = do
           throwIO (InjectedFailure "request captured")
         _ -> throwIO (InjectedFailure "unexpected HTTP operation")) $
       trySync $ S.toList_ (LLMTransport.askOpenAIStreaming config
-        [(LLM.assistantText "hello"){LLM.providerState = Just (LLMTypes.ProviderState "anthropic" [])}])
+        [LLMTypes.ChatMessage "assistant" (Just (LLMTypes.TextContent "hello")) [] Nothing (Just (LLMTypes.ProviderState "anthropic" []))])
     assertBool "capture interrupts transport before any network access" (isLeft outcome)
     IORef.readIORef captured >>= (@?= Just (show (HTTP.responseTimeoutMicro expected)))
     body <- IORef.readIORef capturedBody

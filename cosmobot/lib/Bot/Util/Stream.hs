@@ -12,7 +12,7 @@ module Bot.Util.Stream
 where
 
 import Bot.Util.StreamLifetime (bracketStream, streamFinally)
-import Bot.Prelude
+import Bot.Prelude hiding (state)
 import qualified Bot.Effect.Concurrency as Concurrency
 import qualified Effectful.Concurrent.STM as STM
 import qualified Effectful.Resource as Resource

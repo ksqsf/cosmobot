@@ -31,7 +31,8 @@ saveRunTranscript runId transcript = do
     encoded = TextEncoding.decodeUtf8 . LazyByteString.toStrict . Aeson.encode $
       map withoutProviderState (toList transcript.messages)
     withoutProviderState :: LLM.ChatMessage -> LLM.ChatMessage
-    withoutProviderState message = message{LLM.providerState = Nothing}
+    withoutProviderState LLM.ChatMessage{role, content, toolCalls, toolCallId} =
+      LLM.ChatMessage{role, content, toolCalls, toolCallId, providerState = Nothing}
 
 loadRunTranscript :: Storage.Storage :> es => Text -> Eff es (Maybe [LLM.ChatMessage])
 loadRunTranscript runId = do

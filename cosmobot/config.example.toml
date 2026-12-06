@@ -134,7 +134,8 @@ image = "openai"
 audio = "openai"
 
 [llm.chat_provider.openrouter]
-# Wire protocol: chat_completions (default), responses, anthropic (Messages), or gemini (GenerateContent).
+# Wire protocol: chat_completions (default), responses, anthropic (Messages),
+# gemini (GenerateContent), or gemini_interactions (Interactions).
 api = "chat_completions"
 # API base URL, including /v1 where required; do not append /chat/completions.
 base_url = "https://openrouter.ai/api/v1"
@@ -180,6 +181,17 @@ api_key = ""
 model = "gemini-2.5-flash"
 # Empty uses the model default. Gemini 3 models accept thinkingLevel values.
 reasoning_effort = ""
+max_tokens = 16384
+timeout = 120
+
+# Gemini Interactions API; select with llm.chat = "gemini_interactions".
+[llm.chat_provider.gemini_interactions]
+api = "gemini_interactions"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key = ""
+model = "gemini-3.8-flash"
+# Maps to generation_config.thinking_level; empty uses the model default.
+reasoning_effort = "low"
 max_tokens = 16384
 timeout = 120
 

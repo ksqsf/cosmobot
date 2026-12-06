@@ -1705,7 +1705,7 @@ testCancelledConnectionLog = do
         pure False}
   result <- timeout 5_000_000 $ runRpcServerTest do
     registerScribe "cancellation-test" scribe defaultScribeSettings
-    state <- RPC.newRpcState
+    rpcState <- RPC.newRpcState
     bracket (liftIO (WS.makeListenSocket "127.0.0.1" 0)) (liftIO . Socket.close) \listener -> do
       port <- fromIntegral <$> liftIO (Socket.socketPort listener)
       let cfg = RPCConfig.Config{enabled = True, host = "127.0.0.1", port, token = "secret", allowedBrowserOrigins = []}
@@ -1714,7 +1714,7 @@ testCancelledConnectionLog = do
       Async.withAsync client \_ ->
         bracket (fst <$> liftIO (Socket.accept listener)) (liftIO . Socket.close) \sock -> do
           pending <- liftIO (WS.makePendingConnection sock WS.defaultConnectionOptions)
-          try @AsyncException (RPCServer.rpcServerApp cfg state RPCServer.noRpcServerCallbacks pending)
+          try @AsyncException (RPCServer.rpcServerApp cfg rpcState RPCServer.noRpcServerCallbacks pending)
   result @?= Just (Left ThreadKilled)
   IORef.readIORef unregistered >>= assertBool "connection cleanup did not run"
 

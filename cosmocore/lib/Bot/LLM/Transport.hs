@@ -6,6 +6,7 @@ import Bot.LLM.Provider
 import Bot.LLM.Types
 import qualified Bot.LLM.Anthropic as Anthropic
 import qualified Bot.LLM.Gemini as Gemini
+import qualified Bot.LLM.GeminiInteractions as GeminiInteractions
 import qualified Bot.LLM.Responses as Responses
 import qualified Bot.LLM.OpenAI as Transport
 import Effectful.Timeout
@@ -17,6 +18,7 @@ askChatStreaming
 askChatStreaming cfg messages = case cfg.chatProvider of
   Just provider | provider.api == "anthropic" -> chatAnswerContent <$> Anthropic.askStreaming provider [] messages
   Just provider | provider.api == "gemini" -> chatAnswerContent <$> Gemini.askStreaming provider [] messages
+  Just provider | provider.api == "gemini_interactions" -> chatAnswerContent <$> GeminiInteractions.askStreaming provider [] messages
   Just provider | provider.api == "responses" -> chatAnswerContent <$> Responses.askStreaming provider [] messages
   _ -> Transport.askOpenAIStreaming cfg messages
 
@@ -26,5 +28,6 @@ askChatWithToolsStreaming
 askChatWithToolsStreaming cfg tools messages = case cfg.chatProvider of
   Just provider | provider.api == "anthropic" -> Anthropic.askStreaming provider tools messages
   Just provider | provider.api == "gemini" -> Gemini.askStreaming provider tools messages
+  Just provider | provider.api == "gemini_interactions" -> GeminiInteractions.askStreaming provider tools messages
   Just provider | provider.api == "responses" -> Responses.askStreaming provider tools messages
   _ -> Transport.askOpenAIWithToolsStreaming cfg tools messages
