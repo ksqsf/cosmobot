@@ -83,6 +83,7 @@ askHandlers
   -> [RouteHandler (Eff es)]
 askHandlers toolCfg tools cfg threads =
   [ deletedMessageRoute threads
+  , activeRoute threads
   , haltRoute threads
   , conversationRoute toolCfg tools cfg threads
   , drawRoute cfg threads
@@ -285,6 +286,15 @@ askRoute toolCfg tools cfg threads =
       Concurrency.fireWithHandle "ask.command" \resource ->
         startAskThread "matched ask route" toolCfg tools cfg threads resource message prompt
 
+activeRoute
+  :: (Chat.Chat :> es, Storage.Storage :> es, Prim :> es)
+  => ThreadStore
+  -> RouteHandler (Eff es)
+activeRoute threads =
+  withHelp (RouteHelp "!active" "List active agent threads in this chat.") $
+  stopOn (command "!active") \message _ ->
+    listActiveThreadsForMessage threads message >>= void . Chat.replyTo message . renderActiveThreads
+
 haltRoute
   :: Chat.Chat :> es
   => Storage.Storage :> es
@@ -296,7 +306,7 @@ haltRoute
   => ThreadStore
   -> RouteHandler (Eff es)
 haltRoute threads =
-  withHelp (RouteHelp "!halt [all|<id>...]" "List or stop active agent threads in this chat.") $
+  withHelp (RouteHelp "!halt [all|<id>...]" "Stop the replied, all, or selected active agent threads in this chat.") $
   stopOn (command "!halt") (handleHalt threads)
 
 handleHalt
@@ -309,19 +319,17 @@ handleHalt threads message args
   | Text.null input, isJust message.replyToMessageId = do
       halted <- haltThreadForMessage threads Concurrency.cancel message
       logHalted halted
-  | Text.null input =
-      listActiveThreadsForMessage threads message >>= void . Chat.replyTo message . renderActiveThreads
   | input == "all", isNothing message.replyToMessageId = do
       active <- listActiveThreadsForMessage threads message
       halted <- haltActiveThreadsForMessage threads Concurrency.cancel message (map (.id) active)
       $(logInfo) [i|halted #{length halted} active threads|]
   | otherwise =
       case traverse parseThreadId (Text.words input) of
-        Nothing ->
-          void $ Chat.replyTo message "Usage: !halt, !halt all, or !halt <id>..."
-        Just threadIds -> do
+        Just threadIds@(_ : _) -> do
           halted <- haltActiveThreadsForMessage threads Concurrency.cancel message (ordNub threadIds)
           $(logInfo) [i|halted #{length halted} requested active threads|]
+        _ ->
+          void $ Chat.replyTo message "Usage: reply with !halt, !halt all, or !halt <id>... (use !active to list threads)"
   where
     input = Text.strip args
     logHalted True = $(logInfo) "halted"
