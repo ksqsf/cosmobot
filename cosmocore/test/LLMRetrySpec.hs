@@ -29,36 +29,39 @@ main =
       , testCase "retries configured transient HTTP failures" testRetryableFailures
       , testCase "does not retry permanent HTTP failures" testPermanentFailures
       , testCase "does not retry after yielding output" testNoRetryAfterOutput
-      , testCase "Retry-After rejects overflowing and signed decimals" testRetryAfterOverflow
-      , testCase "large Retry-After sleep remains blocked and cancellable" testLargeRetrySleep
+      , testCase "Retry-After rejects signed decimals and honors the cap boundary" testRetryAfterCapBoundary
+      , testCase "Retry-After beyond the cap fails without sleeping" testRetryAfterBeyondCap
       ]
 
-testRetryAfterOverflow :: IO ()
-testRetryAfterOverflow = do
-  let limit = toInteger (maxBound :: Int)
-      cases = [(show n, 2) | n <- [limit + 1, 2 * (limit + 1) + 10, 10 ^ (100 :: Int)]]
-        <> [("+10", 2), (show limit, maxBound), (show (limit - 1), maxBound - 1)]
-  for_ cases \(raw, expected) -> do
+testRetryAfterCapBoundary :: IO ()
+testRetryAfterCapBoundary =
+  for_ [("+10", 2), ("59", 59), ("60", 60)] \(raw, expected) -> do
     attempts <- IORef.newIORef 0
     delays <- IORef.newIORef []
     result <- runRetry delays (flakyStream attempts 1
       (statusException 429 [("Retry-After", ByteStringChar8.pack raw)]))
     assertRight result
+    IORef.readIORef attempts >>= (@?= 2)
     IORef.readIORef delays >>= (@?= [expected])
 
-testLargeRetrySleep :: IO ()
-testLargeRetrySleep = do
-  attempts <- IORef.newIORef (0 :: Int)
-  let stream = do
-        attempt <- liftIO $ IORef.atomicModifyIORef' attempts (\n -> (n + 1, n))
-        when (attempt == 0) $ lift $ throwIO $
-          statusException 429 [("Retry-After", ByteStringChar8.pack (show (maxBound :: Int)))]
-        S.yield ("done" :: Text)
-  result <- Timeout.timeout 100000 $ runEff $ runConcurrent $
-    startKatipE "llm-retry-spec" "test" $
-      S.toList_ (Retry.retryLLMStreamRequest "large delay" stream)
-  result @?= Nothing
-  IORef.readIORef attempts >>= (@?= 1)
+testRetryAfterBeyondCap :: IO ()
+testRetryAfterBeyondCap = do
+  let limit = toInteger (maxBound :: Int)
+      cases = ["61", "302526", show limit, show (limit + 1), show (10 ^ (100 :: Int) :: Integer)]
+  for_ cases \raw -> do
+    attempts <- IORef.newIORef 0
+    delays <- IORef.newIORef []
+    result <- Timeout.timeout 1_000_000 $ runRetry delays (flakyStream attempts 1
+      (statusException 429 [("Retry-After", ByteStringChar8.pack raw)]))
+    case result of
+      Just (Left actual) -> case fromException actual of
+        Just (HTTP.HttpExceptionRequest _ (HTTP.StatusCodeException response _)) ->
+          HTTPStatus.statusCode (HTTP.responseStatus response) @?= 429
+        _ -> assertFailure ("unexpected failure: " <> displayException actual)
+      Just (Right ()) -> assertFailure ("Retry-After " <> raw <> " must not be retried")
+      Nothing -> assertFailure ("Retry-After " <> raw <> " blocked the request")
+    IORef.readIORef attempts >>= (@?= 1)
+    IORef.readIORef delays >>= (@?= [])
 
 testExponentialBackoff :: IO ()
 testExponentialBackoff = do

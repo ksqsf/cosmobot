@@ -25,6 +25,13 @@ maxLLMRetries :: Int
 maxLLMRetries =
   3
 
+-- | Longest server-requested Retry-After we wait for. Longer requests (for
+-- example quota cooldowns of hours or days) fail immediately instead of
+-- holding the agent run open.
+maxRetryAfterSeconds :: Int
+maxRetryAfterSeconds =
+  60
+
 retryLLMStreamRequest
   :: (Concurrent :> es, IOE :> es, KatipE :> es)
   => Text
@@ -63,12 +70,16 @@ retryLLMStreamRequestWith sleep label source =
           , retries < maxLLMRetries
           , retryableHTTPFailure err -> do
               let nextRetry = retries + 1
-                  delaySeconds = retryDelaySeconds nextRetry err
-              lift do
-                finishedAt <- monotonicMilliseconds
-                $(logWarning) [i|#{label} failed with #{LLM.llmExceptionSummary err}; retrying attempt #{nextRetry + 1}/#{maxLLMRetries + 1} after #{delaySeconds}s elapsed_ms=#{finishedAt - startedAt}|]
-                sleep delaySeconds
-              go nextRetry
+              case retryDelaySeconds nextRetry err of
+                Left requested -> lift do
+                  $(logWarning) [i|#{label} failed with #{LLM.llmExceptionSummary err}; not retrying because Retry-After #{requested}s exceeds #{maxRetryAfterSeconds}s|]
+                  throwIO err
+                Right delaySeconds -> do
+                  lift do
+                    finishedAt <- monotonicMilliseconds
+                    $(logWarning) [i|#{label} failed with #{LLM.llmExceptionSummary err}; retrying attempt #{nextRetry + 1}/#{maxLLMRetries + 1} after #{delaySeconds}s elapsed_ms=#{finishedAt - startedAt}|]
+                    sleep delaySeconds
+                  go nextRetry
           | otherwise ->
               lift (throwIO err)
         Right (Left result) ->
@@ -110,11 +121,18 @@ retryableHTTPContent = \case
   _ ->
     False
 
-retryDelaySeconds :: Int -> SomeException -> Int
+-- | Delay before the given retry, or the refused Retry-After when the server
+-- asks for a longer wait than 'maxRetryAfterSeconds'.
+retryDelaySeconds :: Int -> SomeException -> Either Integer Int
 retryDelaySeconds retryNumber err =
-  max (2 ^ retryNumber) (fromMaybe 0 (retryAfterSeconds err))
+  case retryAfterSeconds err of
+    Just requested
+      | requested > toInteger maxRetryAfterSeconds ->
+          Left requested
+    requested ->
+      Right (max (2 ^ retryNumber) (maybe 0 fromInteger requested))
 
-retryAfterSeconds :: SomeException -> Maybe Int
+retryAfterSeconds :: SomeException -> Maybe Integer
 retryAfterSeconds err =
   case fromException err of
     Just (HTTP.HttpExceptionRequest _ (HTTP.StatusCodeException response _)) ->
@@ -122,14 +140,13 @@ retryAfterSeconds err =
     _ ->
       Nothing
 
-parseDeltaSeconds :: ByteString.ByteString -> Maybe Int
+parseDeltaSeconds :: ByteString.ByteString -> Maybe Integer
 parseDeltaSeconds raw =
   case ByteString.readInteger raw of
     Just (seconds, rest)
       | seconds >= 0
-      , seconds <= toInteger (maxBound :: Int)
       , ByteString.all (\char -> char >= '0' && char <= '9') raw
       , ByteString.null rest ->
-          Just (fromInteger seconds)
+          Just seconds
     _ ->
       Nothing
