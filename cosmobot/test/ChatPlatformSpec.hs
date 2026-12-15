@@ -3,6 +3,7 @@ module Main (main) where
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.Aeson.KeyMap as AesonKeyMap
+import qualified Data.Aeson.Key as AesonKey
 import qualified Bot.Chat.Driver.Discord as Discord
 import qualified Bot.Chat.Driver.Discord.Protocol as DiscordProtocol
 import qualified Bot.Chat.Driver.Matrix as Matrix
@@ -97,6 +98,9 @@ main =
       , testCase "incoming message log is compact and multiline" testIncomingMessageLog
       , testCase "QQ replies over 500 characters use merged forwarding" testQqLongReplyUsesMergedForwarding
       , testCase "QQ invitation actions accept friend and group invites" testQqInvitationActions
+      , testCase "QQ group join requests parse only group add requests" testQqGroupJoinRequests
+      , testCase "QQ group join approval approves the add request flag" testQqGroupJoinApprovalAction
+      , testCase "QQ member info recognizes group admins and owners" testQqMemberInfoIsGroupAdmin
       , testCase "QQ recall converts to a deleted incoming message" testQqRecallConvertsToDeletedMessage
       , testCase "incoming message JSON defaults missing files" testIncomingMessageJsonDefaultsMissingFiles
       , testCase "QQ superuser is also allowed sender" testQqSuperuserIsAlsoAllowedSender
@@ -300,6 +304,47 @@ testQqInvitationActions = do
   QQ.invitationAction (qqRequestEvent "group" (Just "invite")) @?= Just (qqInvitationAction "set_group_add_request" (Just "invite"))
   QQ.invitationAction (qqRequestEvent "group" (Just "add")) @?= Nothing
 
+testQqGroupJoinRequests :: IO ()
+testQqGroupJoinRequests = do
+  let expected = QQ.GroupJoinRequest{groupId = 90001, userId = 10002, flag = "join-flag"}
+  QQ.groupJoinRequest (qqJoinRequestEvent "request" "group" "add" joinRequestFields) @?= Just expected
+  -- Invitations of the bot belong to invitationAction, not to join approval.
+  QQ.groupJoinRequest (qqJoinRequestEvent "request" "group" "invite" joinRequestFields) @?= Nothing
+  QQ.invitationAction (qqJoinRequestEvent "request" "group" "add" joinRequestFields) @?= Nothing
+  QQ.groupJoinRequest (qqJoinRequestEvent "request" "friend" "add" joinRequestFields) @?= Nothing
+  QQ.groupJoinRequest (qqJoinRequestEvent "notice" "group" "add" joinRequestFields) @?= Nothing
+  for_ ["group_id", "user_id", "flag"] \missing ->
+    QQ.groupJoinRequest
+      (qqJoinRequestEvent "request" "group" "add" (filter ((/= missing) . fst) joinRequestFields))
+      @?= Nothing
+  where
+    joinRequestFields =
+      [ ("group_id", Aeson.Number 90001)
+      , ("user_id", Aeson.Number 10002)
+      , ("flag", Aeson.String "join-flag")
+      ]
+
+testQqGroupJoinApprovalAction :: IO ()
+testQqGroupJoinApprovalAction =
+  QQ.groupJoinApprovalAction QQ.GroupJoinRequest{groupId = 90001, userId = 10002, flag = "join-flag"}
+    @?= Aeson.object
+      [ "action" Aeson..= ("set_group_add_request" :: Text)
+      , "params" Aeson..= Aeson.object
+          [ "flag" Aeson..= ("join-flag" :: Text)
+          , "sub_type" Aeson..= ("add" :: Text)
+          , "approve" Aeson..= True
+          ]
+      ]
+
+testQqMemberInfoIsGroupAdmin :: IO ()
+testQqMemberInfoIsGroupAdmin = do
+  for_ [("owner", True), ("admin", True), ("member", False), ("", False), ("Admin", False)] \(role, expected) ->
+    QQ.memberInfoIsGroupAdmin (Aeson.object ["user_id" Aeson..= qqBotUserId, "role" Aeson..= (role :: Text)])
+      @?= expected
+  QQ.memberInfoIsGroupAdmin (Aeson.object ["user_id" Aeson..= qqBotUserId]) @?= False
+  QQ.memberInfoIsGroupAdmin (Aeson.object ["role" Aeson..= Aeson.Null]) @?= False
+  QQ.memberInfoIsGroupAdmin (Aeson.String "admin") @?= False
+
 testQqRecallConvertsToDeletedMessage :: IO ()
 testQqRecallConvertsToDeletedMessage = do
   let original = qqMessageEvent 10001
@@ -424,6 +469,7 @@ testQqSuperuserIsAlsoAllowedSender = do
         , QQ.allowedGroups = []
         , QQ.allowedUsers = []
         , QQ.superusers = [10001]
+        , QQ.autoAcceptJoinRequests = False
         }
       incoming = fromMaybe (error "expected incoming QQ message") $
         QQ.eventToIncomingMessageWith cfg (qqMessageEvent 10001)
@@ -447,6 +493,7 @@ testQqCQMentionStringKeepsMentionedUserIds = do
         , QQ.allowedGroups = []
         , QQ.allowedUsers = []
         , QQ.superusers = []
+        , QQ.autoAcceptJoinRequests = False
         }
       event = (qqMessageEvent 10001)
         { QQ.message = Just (Aeson.String "[CQ:at,qq=123456] hi [CQ:at,qq=424242]")
@@ -1472,6 +1519,20 @@ qqRequestEvent requestType requestSubType =
           , "flag" Aeson..= ("request-flag" :: Text)
           ]
             <> maybe [] (pure . ("sub_type" Aeson..=)) requestSubType
+        )
+    }
+
+qqJoinRequestEvent :: Text -> Text -> Text -> [(AesonKey.Key, Aeson.Value)] -> QQ.Event
+qqJoinRequestEvent postType requestType requestSubType fields =
+  (qqMessageEvent 10002)
+    { QQ.postType = postType
+    , QQ.subType = Just requestSubType
+    , QQ.rawEvent = Aeson.object
+        ( [ "post_type" Aeson..= postType
+          , "request_type" Aeson..= requestType
+          , "sub_type" Aeson..= requestSubType
+          ]
+            <> fields
         )
     }
 

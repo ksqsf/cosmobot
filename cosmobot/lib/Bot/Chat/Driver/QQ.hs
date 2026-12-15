@@ -18,6 +18,10 @@ module Bot.Chat.Driver.QQ
   , eventToIncomingMessageWith
   , banMemberRequest
   , invitationAction
+  , GroupJoinRequest (..)
+  , groupJoinRequest
+  , groupJoinApprovalAction
+  , memberInfoIsGroupAdmin
   , replyAction
   , forwardedMessagesText
   , readActionResponse
@@ -175,6 +179,9 @@ incomingMessagesProtocol driver = do
           S.lift $ Concurrency.fire "qq.group-file-cache" (cacheGroupUpload driver upload)
       | Just action <- invitationAction event ->
           S.lift $ Concurrency.fire "qq.invitation" (acceptInvitation driver action)
+      | driver.config.autoAcceptJoinRequests
+      , Just request <- groupJoinRequest event ->
+          S.lift $ Concurrency.fire "qq.join-request" (acceptGroupJoinRequest driver (event.selfId <|> driver.config.botQQ) request)
       | isHeartbeatEvent event ->
           pure ()
       | otherwise -> do
@@ -626,13 +633,23 @@ getGroupMemberInfo
   -> Integer
   -> Integer
   -> Eff es (Maybe Aeson.Value)
-getGroupMemberInfo driver groupId userId =
+getGroupMemberInfo driver =
+  fetchGroupMemberInfo driver False
+
+fetchGroupMemberInfo
+  :: (IOE :> es, KatipE :> es, Timeout :> es, Concurrent :> es)
+  => Protocol.QQDriver
+  -> Bool
+  -> Integer
+  -> Integer
+  -> Eff es (Maybe Aeson.Value)
+fetchGroupMemberInfo driver noCache groupId userId =
   (.data_) <$> sendAction driver (Aeson.object
     [ "action" Aeson..= Aeson.String "get_group_member_info"
     , "params" Aeson..= Aeson.object
         [ "group_id" Aeson..= groupId
         , "user_id" Aeson..= userId
-        , "no_cache" Aeson..= False
+        , "no_cache" Aeson..= noCache
         ]
     ])
 
@@ -1025,6 +1042,68 @@ acceptInvitation driver action = do
       let ActionResponse{message = failure} = response
       in $(logWarning) [i|Failed to accept QQ invitation: #{fromMaybe "unknown error" failure}|]
 
+-- | A user's request to join a QQ group.
+data GroupJoinRequest = GroupJoinRequest
+  { groupId :: !Integer
+  , userId :: !Integer
+  , flag :: !Text
+  }
+  deriving (Eq, Show)
+
+groupJoinRequest :: Event -> Maybe GroupJoinRequest
+groupJoinRequest event
+  | event.postType /= "request" = Nothing
+  | otherwise =
+      Aeson.parseMaybe (Aeson.withObject "QQ group join request" \o -> do
+        requestType <- o Aeson..: "request_type"
+        subType <- o Aeson..: "sub_type"
+        guard (requestType == ("group" :: Text) && subType == ("add" :: Text))
+        GroupJoinRequest
+          <$> o Aeson..: "group_id"
+          <*> o Aeson..: "user_id"
+          <*> o Aeson..: "flag") event.rawEvent
+
+groupJoinApprovalAction :: GroupJoinRequest -> Aeson.Value
+groupJoinApprovalAction request =
+  Aeson.object
+    [ "action" Aeson..= ("set_group_add_request" :: Text)
+    , "params" Aeson..= Aeson.object
+        [ "flag" Aeson..= request.flag
+        , "sub_type" Aeson..= ("add" :: Text)
+        , "approve" Aeson..= True
+        ]
+    ]
+
+-- | Whether OneBot member info describes a group admin or owner.
+memberInfoIsGroupAdmin :: Aeson.Value -> Bool
+memberInfoIsGroupAdmin info =
+  Aeson.parseMaybe (Aeson.withObject "QQ group member" (Aeson..: "role")) info
+    `elem` [Just ("admin" :: Text), Just "owner"]
+
+-- | Approve a join request only when the bot currently administers the group.
+acceptGroupJoinRequest
+  :: (IOE :> es, KatipE :> es, Timeout :> es, Concurrent :> es)
+  => Protocol.QQDriver
+  -> Maybe Integer
+  -> GroupJoinRequest
+  -> Eff es ()
+acceptGroupJoinRequest driver botId request =
+  katipAddContext (sl "qq_group_id" request.groupId <> sl "qq_user_id" request.userId) case botId of
+    Nothing ->
+      $(logWarning) "Cannot auto-accept QQ join request without a bot id"
+    Just selfId -> do
+      botInfo <- fetchGroupMemberInfo driver True request.groupId selfId
+      if maybe False memberInfoIsGroupAdmin botInfo
+        then do
+          response <- sendAction driver (groupJoinApprovalAction request)
+          if actionSucceeded response
+            then $(logInfo) "Accepted QQ group join request"
+            else
+              let ActionResponse{message = failure} = response
+              in $(logWarning) [i|Failed to accept QQ group join request: #{fromMaybe "unknown error" failure}|]
+        else
+          $(logDebug) "Ignoring QQ group join request; bot is not a group admin"
+
 isHeartbeatEvent :: Event -> Bool
 isHeartbeatEvent event =
   event.postType == "meta_event"
@@ -1106,6 +1185,7 @@ defaultMessageConfig =
     , allowedGroups = []
     , allowedUsers = []
     , superusers = []
+    , autoAcceptJoinRequests = False
     }
 
 qqMessageDigest :: Config -> Event -> MessageDigest

@@ -25,6 +25,7 @@ data Config = Config
   , allowedGroups :: ![Integer]
   , allowedUsers :: ![Integer]
   , superusers :: ![Integer]
+  , autoAcceptJoinRequests :: !Bool
   }
 
 instance Show Config where

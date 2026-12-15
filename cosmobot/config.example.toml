@@ -77,6 +77,8 @@ bot_id = 0
 superusers = []
 allowed_groups = []
 allowed_users = []
+# Approve requests to join any group where the bot is an admin or owner.
+auto_accept_join_requests = false
 
 [driver.telegram]
 # Bot API token issued by BotFather.

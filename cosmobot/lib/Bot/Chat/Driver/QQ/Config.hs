@@ -28,6 +28,7 @@ data FileConfig = FileConfig
   , allowedGroups :: ![Integer]
   , allowedUsers :: ![Integer]
   , superusers :: ![Integer]
+  , autoAcceptJoinRequests :: !Bool
   }
 
 instance Show FileConfig where
@@ -44,6 +45,7 @@ schema = Schema.ConfigSchema
     <*> fmap (fromMaybe []) (optKey "allowed_groups")
     <*> fmap (fromMaybe []) (optKey "allowed_users")
     <*> fmap (fromMaybe []) (optKey "superusers")
+    <*> fmap (fromMaybe False) (optKey "auto_accept_join_requests")
   , Schema.options =
       [ requiredText "host" "Host" "OneBot websocket host." (toText . (.host)) (toText . (.host))
       , requiredInt "port" "Port" "OneBot websocket port." (.port) (.port)
@@ -53,6 +55,7 @@ schema = Schema.ConfigSchema
       , Schema.option ["allowed_groups"] "Allowed groups" "QQ groups allowed to use the bot." owner (Schema.list "integer") [] Aeson.Null (.allowedGroups) (.allowedGroups)
       , Schema.option ["allowed_users"] "Allowed users" "QQ users allowed to use the bot." owner (Schema.list "integer") [] Aeson.Null (.allowedUsers) (.allowedUsers)
       , Schema.option ["superusers"] "Superusers" "QQ users with administrative access." owner (Schema.list "integer") [] Aeson.Null (.superusers) (.superusers)
+      , Schema.option ["auto_accept_join_requests"] "Auto-accept join requests" "Approve requests to join any QQ group where the bot is an admin or owner." owner Schema.boolean False Aeson.Null (.autoAcceptJoinRequests) (.autoAcceptJoinRequests)
       ]
   , Schema.sections = [Schema.section [] "QQ" ["drivers"] "Chat drivers"]
   , Schema.repeatableSections = []
@@ -76,4 +79,5 @@ toRuntimeConfig cfg =
     , allowedGroups = cfg.allowedGroups
     , allowedUsers = cfg.allowedUsers
     , superusers = cfg.superusers
+    , autoAcceptJoinRequests = cfg.autoAcceptJoinRequests
     }
