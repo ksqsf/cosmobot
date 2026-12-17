@@ -148,6 +148,7 @@ checkBubblewrap = do
         [ "--unshare-all", "--share-net", "--unshare-user"
         , "--die-with-parent", "--new-session", "--disable-userns"
         , "--cap-drop", "ALL", "--dir", "/usr", "--ro-bind", "/usr", "/usr"
+        , "--ro-bind-try", "/nix", "/nix"
         , "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"
         , "--", "/usr/bin/python3", "-I", "-S", "-B", "-c", "pass"
         ]
@@ -368,13 +369,15 @@ bwrapArguments config gateFd infoFd =
   , "--info-fd", showFd infoFd
   , "--block-fd", showFd gateFd
   , "--dir", "/usr", "--ro-bind", "/usr", "/usr"
+  , "--ro-bind-try", "/nix", "/nix"
   , "--symlink", "usr/lib", "/lib"
   , "--symlink", "usr/lib64", "/lib64"
   , "--dir", "/opt", "--dir", "/opt/cosmobot"
   , "--dir", "/etc", "--dir", "/etc/ssl", "--dir", "/etc/ssl/certs"
   , "--ro-bind", config.workerPath, "/opt/cosmobot/worker.py"
   ]
-  <> [ "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"
+  <> [ "--ro-bind-try", "/etc/static", "/etc/static"
+     , "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"
      , "--ro-bind", "/etc/hosts", "/etc/hosts"
      , "--ro-bind", "/etc/nsswitch.conf", "/etc/nsswitch.conf"
      , "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"
